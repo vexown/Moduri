@@ -71,6 +71,7 @@ target_include_directories(bootloader PRIVATE
 target_link_libraries(bootloader PRIVATE
                         pico_stdlib
                         hardware_flash
+                        hardware_xip_cache
 )
 
 # Use custom linker script

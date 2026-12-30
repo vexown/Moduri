@@ -120,12 +120,12 @@ Use the provided upload script:
 ./UploadImageToServer.sh
 ```
 
-This copies the compiled binary from `./output/moduri_bank_B.bin` to `/var/www/html/firmware.bin` and restarts Apache.
+This copies the compiled binary from `./output/moduri.bin` to `/var/www/html/firmware.bin` and restarts Apache.
 
 Alternatively, to upload manually:
 
 ```bash
-sudo cp ./output/moduri_bank_B.bin /var/www/html/firmware.bin
+sudo cp ./output/moduri.bin /var/www/html/firmware.bin
 sudo chown www-data:www-data /var/www/html/firmware.bin
 sudo chmod 644 /var/www/html/firmware.bin
 sudo systemctl restart apache2

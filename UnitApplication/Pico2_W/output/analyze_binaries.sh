@@ -131,7 +131,8 @@ analyze_binary() {
 
         if [[ $address_dec -ge 0x20000000 && $address_dec -lt 0x20042000 ]]; then
             echo -e "$line" >> $temp_ram_file
-        elif [[ $address_dec -ge 0x10000000 && $address_dec -lt 0x10200000 ]]; then
+        # 0x105E0000 = APP_XIP_START + APP_BANK_SIZE = 0x10400000 + 0x1E0000 (see flash_layout.h)
+        elif [[ $address_dec -ge 0x10000000 && $address_dec -lt 0x105E0000 ]]; then
             echo -e "$line" >> $temp_flash_file
         else
             echo "Error: Address $address (0x$address_dec) is outside of defined RAM/FLASH ranges" >> $OUTPUT_DIR/symbols_outside_ranges.txt
@@ -214,10 +215,10 @@ else
 fi
 
 # Check application files
-if [ ! -f "moduri_bank_A.elf" ] || [ ! -f "moduri_bank_A.bin" ]; then
+if [ ! -f "moduri.elf" ] || [ ! -f "moduri.bin" ]; then
     echo "Warning: Application (moduri) files not found"
 else
-    analyze_binary "moduri_bank_A.bin" "moduri_bank_A.elf" "moduri"
+    analyze_binary "moduri.bin" "moduri.elf" "moduri"
 fi
 
 echo "All analyses complete. Check the binary_analysis_* directories for results."

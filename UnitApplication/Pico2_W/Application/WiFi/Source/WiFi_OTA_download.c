@@ -231,7 +231,7 @@ int download_firmware(void)
     uint8_t active_bank = check_active_bank();
     if (active_bank == INVALID_BANK) 
     {
-        LOG("Failed to read active bank from flash\n");
+        LOG("Cannot tell which bank we are running from\n");
         return result;
     }
     else

@@ -15,7 +15,7 @@
 set -euo pipefail
 
 # Define source and destination file paths
-SOURCE_FILE="./output/moduri_bank_B.bin" # the app binary is in this location by default after build
+SOURCE_FILE="./output/moduri.bin" # the app binary is in this location by default after build
 DEST_FILE="/var/www/html/firmware.bin" # the location where the apache2 server serves files
 
 # Check if the source file exists

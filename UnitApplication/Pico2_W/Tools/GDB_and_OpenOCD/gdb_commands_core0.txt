@@ -4,9 +4,8 @@ target remote localhost:3333
 # Reset the MCU and halt execution immediately after the reset
 monitor reset halt
 
-# Load the program into the target device to ensure the 
-# latest version of your program is on the device.
-#load - currently disabled, uncomment to enable
+# Don't use 'load' for the application: moduri.elf is linked at 0x10400000, which is past the end of the flash,
+# so it could overwrite the bootloader. Use Flash_Application.sh instead (the reason and references are there).
 
 # Set a breakpoint at the main function
 break main

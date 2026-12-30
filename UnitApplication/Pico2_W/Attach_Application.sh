@@ -25,10 +25,10 @@
 # under the debugger will not trigger a reset while you inspect.
 #
 # Usage:
-#   ./Attach_Application.sh [path/to/matching.elf]   (defaults to bank A)
+#   ./Attach_Application.sh [path/to/matching.elf]
 # ****************************************************************************
 
-ELF="${1:-output/moduri_bank_A.elf}"
+ELF="${1:-output/moduri.elf}"
 
 # Function to launch OpenOCD (same pattern as Debug_Application.sh)
 launch_openocd() {

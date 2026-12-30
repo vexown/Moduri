@@ -1,6 +1,6 @@
 # How OTA Works in Moduri (Pico 2 W / RP2350)
 
-> Working document, written from the current `main` (commit `c931ede`).
+> Working document. Written from commit `c931ede`, then updated for the single-image layout (one application image that runs from either bank, ch. 6).
 > Each chapter goes deeper than the one before it. Chapters 1–3 give the whole picture, chapters 4–14 walk through the code, and chapters 15–16 cover failure behaviour and the gaps I found while reading.
 >
 > All paths are relative to `UnitApplication/Pico2_W/` unless stated otherwise.
@@ -14,7 +14,7 @@
 3. [The end-to-end story of one update](#3-the-end-to-end-story-of-one-update)
 4. [Flash memory layout](#4-flash-memory-layout)
 5. [The boot metadata record](#5-the-boot-metadata-record)
-6. [Build system: why there are two application images](#6-build-system-why-there-are-two-application-images)
+6. [Build system: one image that runs from either bank](#6-build-system-one-image-that-runs-from-either-bank)
 7. [Provisioning a board for the first time](#7-provisioning-a-board-for-the-first-time)
 8. [The server side: Apache2, certificate, upload](#8-the-server-side-apache2-certificate-upload)
 9. [The bootloader in detail](#9-the-bootloader-in-detail)
@@ -61,8 +61,7 @@ What the scheme here does **not** do yet: verify image integrity (CRC/hash), ver
 ```
  ┌───────────────────────────── Developer PC ─────────────────────────────┐
  │                                                                         │
- │  Build.sh ──► output/moduri_bank_A.bin, moduri_bank_B.bin,              │
- │               bootloader.elf, metadata.bin                              │
+ │  Build.sh ──► output/moduri.bin, bootloader.elf, metadata.bin           │
  │                                                                         │
  │  UploadImageToServer.sh ──► /var/www/html/firmware.bin                  │
  │                                                                         │
@@ -91,14 +90,15 @@ What the scheme here does **not** do yet: verify image integrity (CRC/hash), ver
  │                                                                         │
  │  ┌─ Bootloader (0x10000000, every boot) ─────────────────────────────┐  │
  │  │ read metadata → if update_pending: validate inactive bank, flip   │  │
- │  │ active_bank, write metadata → set VTOR/MSP → jump to active bank  │  │
+ │  │ active_bank, write metadata → map active bank to 0x10400000       │  │
+ │  │ (ATRANS) → set VTOR/MSP → jump to 0x10400000                      │  │
  │  └────────────────────────────────────────────────────────────────────┘  │
  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
 | Actor | Lives in | Responsibility |
 |---|---|---|
-| **Bootloader** | `Bootloader/main.c` | Picks the bank to run, applies the bank switch, jumps to the app |
+| **Bootloader** | `Bootloader/main.c` | Picks the bank to run, applies the bank switch, maps that bank to the application window, jumps to the app |
 | **Metadata** | 4 KB sector at `0x1003F000`, struct in `Common/FlashUtils/Include/metadata.h` | Shared state between bootloader and app (`active_bank`, `update_pending`, `version`) |
 | **FlashUtils** | `Common/FlashUtils/` | Library linked into **both** the bootloader and the app: flash layout constants, metadata read/write, raw flash write |
 | **WiFi state machine** | `Application/WiFi/Source/WiFi_main.c` | Receives `cmd:5`, runs the update flow, sets `update_pending`, reboots |
@@ -115,8 +115,8 @@ What the scheme here does **not** do yet: verify image integrity (CRC/hash), ver
 This is the full timeline, assuming the board currently runs from **Bank A**.
 
 **On the PC**
-1. `./Build.sh` builds the bootloader, `metadata.bin`, and **two** copies of the app: one linked to run at Bank A's address, one linked for Bank B (see ch. 6).
-2. `./UploadImageToServer.sh` copies `output/moduri_bank_B.bin` to `/var/www/html/firmware.bin` and restarts Apache.
+1. `./Build.sh` builds the bootloader, `metadata.bin`, and the application image, which runs from either bank (see ch. 6).
+2. `./UploadImageToServer.sh` copies `output/moduri.bin` to `/var/www/html/firmware.bin` and restarts Apache.
 3. You send `cmd:5` over the normal TCP command channel (port 8080) to the Pico.
 
 **On the Pico (application, Bank A)**
@@ -125,7 +125,7 @@ This is the full timeline, assuming the board currently runs from **Bank A**.
 5. On the next `WiFi_MainFunction()` tick, `WiFi_UpdateState()` runs. It disconnects from the command server, opens a new TCP connection to `OTA_HTTPS_SERVER_IP_ADDRESS:443`, and calls `download_firmware()`.
 6. `download_firmware()`:
    - disables the hardware watchdog,
-   - reads metadata → active = A, so the **target is B** (flash offset `0x220000`),
+   - asks `check_active_bank()` → running from A, so the **target is B** (flash offset `0x220000`),
    - sets up mbedTLS and runs the TLS handshake,
    - sends `GET /firmware.bin`,
    - parses the HTTP response headers (`200 OK`, `Content-Length`),
@@ -138,8 +138,8 @@ This is the full timeline, assuming the board currently runs from **Bank A**.
 **On the Pico (bootloader)**
 
 9. The bootrom runs the bootloader at `0x10000000`. It reads the metadata: valid magic, `active_bank = A`, `update_pending = true`.
-10. `handle_pending_update()` checks Bank B's vector table (initial SP in RAM, reset vector in flash). The check passes, so it sets `active_bank = B`, `update_pending = false`, `boot_attempts = 0`, and writes the metadata.
-11. `jump_to_application(0x10220000)`: it sets VTOR to Bank B, loads MSP from B's vector table, and jumps to B's reset handler.
+10. `handle_pending_update()` checks Bank B's vector table (initial SP in RAM, reset vector inside the application window). The check passes, so it sets `active_bank = B`, `update_pending = false`, `boot_attempts = 0`, and writes the metadata.
+11. `jump_to_application(0x10220000)`: it maps Bank B to `0x10400000`, sets VTOR there, loads MSP from the vector table, and jumps to the reset handler.
 
 **On the Pico (application, Bank B, new firmware)**
 
@@ -164,6 +164,8 @@ Defined in `Common/FlashUtils/Include/flash_layout.h`:
  0x10400000       0x400000                   end of flash
 ```
 
+Above the physical flash there is one more address range, the **application window** at `0x10400000` (`APP_XIP_START`). It isn't extra memory: the bootloader makes the active bank visible there (ch. 6.2). The application is linked for this address.
+
 252 + 4 + 1920 + 1920 = 4096 KB, so the whole chip is allocated with nothing left over.
 
 Things to note:
@@ -174,14 +176,14 @@ Things to note:
 - The bootloader asserts at compile time that both banks are **64 KB aligned** (`Bootloader/main.c:25-26`).
 - The header still carries a `TODO - values below are not fully correct, just a placeholder`. The numbers do match the linker scripts and the flashing scripts, though, so they are consistent across the project.
 
-The same layout is duplicated in three other places, which must all agree:
+The same layout is duplicated in these places, which must all agree:
 
 | Where | What it hard-codes |
 |---|---|
 | `Bootloader/bootloader.ld` | `BOOTLOADER_FLASH ORIGIN = 0x10000000, LENGTH = 252K` |
-| `Application/application_bank_A.ld` | `APP_FLASH_BANK_A ORIGIN = 0x10040000, LENGTH = 1920K` |
-| `Application/application_bank_B.ld` | `APP_FLASH_BANK_B ORIGIN = 0x10220000, LENGTH = 1920K` |
+| `Application/application.ld` | `APP_FLASH ORIGIN = 0x10400000, LENGTH = 1920K` |
 | `Flash_Bootloader.sh` | `program output/metadata.bin 0x1003F000` |
+| `Flash_Application.sh` | writes `moduri.bin` to `0x10040000` and `0x10220000` |
 
 ---
 
@@ -226,9 +228,9 @@ The version encoding comes from `Common/FlashUtils/Include/fw_version.h`. `FW_VE
 
 `read_metadata_from_flash()` (`flash_operations.c:7`) is simple. It points a `const boot_metadata_t*` at `0x1003F000` (an XIP read, so a plain memory read). If `magic` doesn't match it returns `false`. Otherwise it `memcpy`s the struct into RAM. No CRC is involved: the magic number is the only validity check.
 
-Helpers built on top of it:
-- `check_active_bank()` returns `BANK_A`, `BANK_B` or `INVALID_BANK (0xFF)`.
-- `check_current_fw_version()` returns `version`, or `0xFFFFFFFF` if the metadata is invalid.
+`check_current_fw_version()` is built on top of it: it returns `version`, or `0xFFFFFFFF` if the metadata is invalid.
+
+`check_active_bank()` does **not** use the metadata. It reads the address translation register (ch. 6.2), so it reports the bank the code is really running from: `BANK_A`, `BANK_B` or `INVALID_BANK (0xFF)`.
 
 ### 5.3 Writing it
 
@@ -255,54 +257,79 @@ The erase-then-program window is the **one non-atomic moment** of the whole sche
 
 ---
 
-## 6. Build system: why there are two application images
+## 6. Build system: one image that runs from either bank
 
 ### 6.1 The core problem
 
 An ARM Cortex-M image is **linked for a specific address**. The vector table holds absolute addresses of handlers. Function pointers, literal pools, `.rodata` references and the `.data` load address are all absolute. An image linked for `0x10040000` will not run correctly from `0x10220000`. The code is not position-independent.
 
-So the project builds **the same source twice**, with two linker scripts that differ only in the `ORIGIN` of the flash region:
+The project used to solve this by building the same source twice, once per bank. That broke in practice, because the server only ever offered the Bank B build (ch. 16.1). Now there is **one image**, and the hardware makes it appear at the same address whichever bank it is stored in.
+
+### 6.2 Address translation (ATRANS)
+
+The QMI (QSPI Memory Interface) is the hardware between the CPU and the flash chip. The RP2350 reserves 16 MB of addresses for the chip (`0x10000000`–`0x10FFFFFF`), even though ours is only 4 MB. These *addresses* (not the chip) are split into four 4 MB windows. Each window has an `ATRANSx` register that says which part of the chip is visible through it, so the same flash can be visible at two addresses at once. The project uses two windows:
+
+| Window | Address | Mapping | Used for |
+|---|---|---|---|
+| 0 | `0x10000000` | identity, never changed | bootloader, metadata, both banks at their physical positions |
+| 1 | `0x10400000` | **the active bank**, set by the bootloader | the running application |
 
 ```
-$ diff application_bank_A.ld application_bank_B.ld
-<     APP_FLASH_BANK_A(rx)   : ORIGIN = 0x10040000, LENGTH = 1920K
->     APP_FLASH_BANK_B(rx)   : ORIGIN = 0x10220000, LENGTH = 1920K
-   (+ every "> APP_FLASH_BANK_x" reference renamed)
+                     physical flash                  application window
+ 0x10040000   ┌──────────────────────┐
+              │        Bank A        │ ──┐ active = A
+ 0x10220000   ├──────────────────────┤   ├──►  0x10400000 .. 0x105DFFFF
+              │        Bank B        │ ──┘ active = B
+ 0x10400000   └──────────────────────┘
 ```
 
-You can see the difference in the first 8 bytes of each `.bin` (initial SP, reset vector):
+`ATRANS1` (`0x400D0038`) has a `SIZE` field (bits 26:16) and a `BASE` field (bits 11:0), both in units of 4 KB:
 
 ```
-moduri_bank_A.bin: 20082000 1004015d   ← reset handler in Bank A
-moduri_bank_B.bin: 20082000 1022015d   ← reset handler in Bank B
+Bank A active: 0x01E00040   size 0x1E0 (1920 KB), base 0x040 → flash offset 0x040000
+Bank B active: 0x01E00220   size 0x1E0 (1920 KB), base 0x220 → flash offset 0x220000
 ```
 
-### 6.2 CMake structure
+Things to remember:
+- **The erase/program functions are not affected.** They always take physical flash offsets, so the download code still writes to `APP_BANK_x_OFFSET`.
+- **The XIP cache works on virtual addresses.** It doesn't know about ATRANS, so it must be invalidated after the mapping changes.
+- **The setting is lost on reset.** The bootloader sets it again on every boot.
+- **Never flash `moduri.elf` directly, and don't use GDB `load`.** Its addresses start at `0x10400000`, which is past the end of the 4 MB chip. The boot ROM wraps UF2 writes like that back to the start of flash, onto the bootloader. We assume OpenOCD could do the same (not tested). Use `Flash_Application.sh`, which writes the raw `.bin` to the physical bank addresses. The ELF is only for debug symbols.
+
+References (RP2350 datasheet, RP-008373-DS-4, release 9, 19/11/2026, page numbers as printed in the footer):
+
+| Claim | Where |
+|---|---|
+| 16 MB of addresses per flash chip | 12.14.1, p. 1136 |
+| A bootloader can choose between images linked for the same address | 12.14.1, p. 1136–1137 |
+| 4 MB windows, `BASE` and `SIZE`, bus error past `SIZE` | 12.14.4, p. 1143–1144 |
+| `ATRANS1` fields and 4 KB units | 12.14.6, table 1417, p. 1161 |
+| Cache must be flushed after a change | 12.14.4.2, p. 1144 |
+| Identity mapping after reset | 12.14.6, p. 1147 |
+| Erase/program take offsets from the start of flash | 5.4.8.10–11, p. 355–356 |
+| UF2 writes past the end of flash wrap to the start | 5.5.2, p. 366 |
+| `ATRANS1` can be changed without disabling the flash interface | Not in the datasheet. The RP2350 boot ROM does the same, see the comment at `map_bank_to_app_window()` in `Bootloader/main.c`. |
+
+### 6.3 CMake structure
 
 - Top-level `CMakeLists.txt`: enables mbedTLS in the SDK (`PICO_ENABLE_SSL`), points it at `Application/OS/Include/mbedtls_config.h`, and adds the subdirectories in order: `Common/FlashUtils` → `Bootloader` → `Application`.
 - `Common/FlashUtils/CMakeLists.txt`: a static library `flash_utils`, linked into both the bootloader and the app. This is how both sides share the same layout constants and metadata code.
-- `Application/CMakeLists.txt`: a `create_moduri_target(name, linker_script)` function, called twice:
-  ```cmake
-  create_moduri_target(moduri_bank_A "application_bank_A.ld")
-  create_moduri_target(moduri_bank_B "application_bank_B.ld")
-  ```
-  Both link `pico_mbedtls`, `pico_cyw43_arch_lwip_sys_freertos`, FreeRTOS, etc.
+- `Application/CMakeLists.txt`: `create_moduri_target(moduri "application.ld")`. It links `pico_mbedtls`, `pico_cyw43_arch_lwip_sys_freertos`, FreeRTOS, etc. The UF2 is made from the `.bin` at Bank A's physical address, not from the ELF, for the reason given above.
 - `Bootloader/CMakeLists.txt` builds two things:
-  - **`bootloader`**: a normal SDK executable with the custom `bootloader.ld` (252 KB region at `0x10000000`). It links only `pico_stdlib`, `hardware_flash` and `flash_utils`: no RTOS, no WiFi.
+  - **`bootloader`**: a normal SDK executable with the custom `bootloader.ld` (252 KB region at `0x10000000`). It links only `pico_stdlib`, `hardware_flash`, `hardware_xip_cache` and `flash_utils`: no RTOS, no WiFi.
   - **`metadata.bin`**: `initial_metadata.c` defines one `const boot_metadata_t` in section `.boot_config`. CMake compiles it as an **object library** and runs `objcopy -O binary` on the `.o`, which yields the raw 24 bytes. (`Bootloader/metadata.ld` exists but nothing references it; the object file is never linked. The address `0x1003F000` is supplied by `Flash_Bootloader.sh` instead.)
 
-### 6.3 Outputs
+### 6.4 Outputs
 
 `Build.sh` copies everything to `output/`:
 
 ```
 bootloader.{elf,bin,uf2,elf.map}
 metadata.bin
-moduri_bank_A.{elf,bin,uf2,elf.map}
-moduri_bank_B.{elf,bin,uf2,elf.map}
+moduri.{elf,bin,uf2,elf.map}
 ```
 
-The `.bin` files are what OTA ships: raw bytes starting at the bank's first address, with no header. The current app image is ~462 KB.
+`moduri.bin` is what OTA ships: raw bytes starting at the bank's first address, with no header. The current app image is ~462 KB.
 
 ---
 
@@ -313,7 +340,7 @@ OTA can only update the **application**. The bootloader and metadata must alread
 1. **`./Flash_Bootloader.sh`**: one OpenOCD session that
    - programs `bootloader.elf` (lands at `0x10000000` thanks to its ELF addresses),
    - programs `metadata.bin` at **`0x1003F000`** (a raw `.bin` has no address, so the script supplies it).
-2. **`./Flash_Application.sh`**: programs **both** `moduri_bank_A.elf` and `moduri_bank_B.elf`, so both banks start out valid.
+2. **`./Flash_Application.sh`**: writes `moduri.bin` to **both** banks, so both start out valid.
 
 After this, `active_bank = A` (from `initial_metadata.c`) and the board boots into Bank A.
 
@@ -349,7 +376,7 @@ Because the cert is self-signed, it acts as its own CA. Compiling it into the fi
 - `ModuriConfig.h`: `OTA_ENABLED ON` forces `PICO_W_AS_TCP_SERVER == OFF` (the Pico must be a TCP client) and `USE_STATIC_IP == ON` (compile-time `#error`s otherwise).
 
 ### 8.4 Upload
-`UploadImageToServer.sh` always copies **`output/moduri_bank_B.bin`** to `/var/www/html/firmware.bin` and restarts Apache. Note the hard-coded **B**. It matters a lot; see ch. 16.1.
+`UploadImageToServer.sh` copies `output/moduri.bin` to `/var/www/html/firmware.bin` and restarts Apache. The same file is right for both banks.
 
 ---
 
@@ -378,13 +405,15 @@ main()
 
 ```c
 if (vector_table[0] < 0x20000000 || vector_table[0] > 0x20082000) return false; // initial SP in SRAM
-if (vector_table[1] < 0x10000000 || vector_table[1] > 0x10400000) return false; // reset vector in flash
+if (vector_table[1] < APP_XIP_START ||
+    vector_table[1] >= (APP_XIP_START + APP_BANK_SIZE)) return false;           // reset vector in the application window
 ```
 
 That's the whole check: the first two words *look like* a Cortex-M vector table. In practice:
 - An **erased** bank (`0xFFFFFFFF`) fails. Good.
 - A **half-written** bank whose first sector was written passes. The OTA writes the start of the image first, so after the first 64 KB chunk lands, the bank "validates".
-- An image linked for the **other** bank passes, because its reset vector is still somewhere in flash.
+- An old image linked directly for Bank A or Bank B fails, because its reset vector is outside the application window. Good.
+- Another product's image built with the same single-image layout passes. Nothing identifies the product yet (ch. 16.5).
 - A corrupted body with an intact vector table passes.
 
 ### 9.3 `jump_to_application()`: handing over the CPU
@@ -392,16 +421,17 @@ That's the whole check: the first two words *look like* a Cortex-M vector table.
 ```c
 (void)save_and_disable_interrupts();   // no IRQs while we swap vector tables
 __dsb(); __isb();
-scb_hw->vtor = app_bank_address;       // exceptions now vector through the app's table
-app_sp    = ((uint32_t*)app_bank_address)[0];
-app_reset = ((uint32_t*)app_bank_address)[1];
+map_bank_to_app_window(app_bank_address); // ATRANS1 → this bank, then invalidate the XIP cache
+scb_hw->vtor = APP_XIP_START;          // exceptions now vector through the app's table
+app_sp    = ((uint32_t*)APP_XIP_START)[0];
+app_reset = ((uint32_t*)APP_XIP_START)[1];
 __set_MSP(app_sp);                     // MSR msp, r — the app gets a fresh stack
 __dsb(); __isb();
 ((void(*)(void))app_reset)();          // never returns
 ```
 
-This is the standard Cortex-M "chain-load" sequence. It does what the hardware does on reset, but for an image at a non-zero offset:
-1. **VTOR** (Vector Table Offset Register) tells the core where the exception table is. Once it points at the bank, all interrupts go to the app's handlers.
+This is the standard Cortex-M "chain-load" sequence. It does what the hardware does on reset, but for an image at a non-zero offset. The bank is mapped to the application window first (ch. 6.2). The function that does this runs from RAM, so no code is fetched from flash while the mapping changes. Then:
+1. **VTOR** (Vector Table Offset Register) tells the core where the exception table is. Once it points at the window, all interrupts go to the app's handlers.
 2. **MSP** is loaded from word 0 of the app's table, as the core does at reset.
 3. The jump goes to word 1, the app's reset handler (SDK `crt0.S`). That copies `.data`, zeroes `.bss`, runs `runtime_init`, then `main()`.
 
@@ -437,7 +467,7 @@ Commands arrive as ASCII `"cmd:N"` from `CentralApplication/*.py`. The relevant 
 1. `tcp_client_disconnect()` drops the command connection. There is only one global TCP client (`clientGlobal`), so it gets repurposed.
 2. `start_TCP_client(OTA_HTTPS_SERVER_IP_ADDRESS, 443)`. On failure it goes to `WiFiState = INIT` and returns, so the board reconnects to the command server.
 3. `download_firmware()`, then branches on the result:
-   - **`0` (complete):** read metadata → `update_pending = true` → write → read back and log. If the metadata was unreadable, it writes a fresh record with `active_bank = A`, `update_pending = true` (see ch. 16 for why that's questionable). Then `reset_system()`.
+   - **`0` (complete):** read metadata → `update_pending = true` → write → read back and log. If the metadata was unreadable, it writes a fresh record with the bank it is really running from (`check_active_bank()`) and `update_pending = true`. Then `reset_system()`.
    - **`> 0` (partial byte count):** log, `reset_system()`.
    - **`< 0` (error):** log, `reset_system()`.
 
@@ -660,7 +690,7 @@ bool __not_in_flash_func(write_to_flash)(uint32_t off, const uint8_t *data, size
     return true;                                  // no readback verify (TODO)
 }
 ```
-- **`__not_in_flash_func`** places the function in SRAM (`.time_critical`), so every instruction on the critical path is RAM-resident. The SDK's `flash_range_erase/program` are already in RAM. The comment records why: a deterministic hang at Bank B sector `0x24c000` on the 3rd consecutive OTA, with XIP cache aliasing as the suspected cause.
+- **`__not_in_flash_func`** places the function in SRAM (`.time_critical`), so every instruction on the critical path is RAM-resident. The SDK's `flash_range_erase/program` are already in RAM. There used to be a deterministic hang here at Bank B sector `0x24c000` on the 3rd consecutive OTA. The cause was ch. 16.1: the board was still running from Bank B while erasing it.
 - **Interrupts off** stops the RTOS tick, lwIP and CYW43 from running mid-operation.
 - **Single-core RTOS** (`configNUMBER_OF_CORES 1`): core 1 isn't running application code, so no cross-core lockout is needed. If you ever go SMP, `flash_safe_execute()` or a multicore lockout becomes mandatory.
 - `data` must be in RAM. It is (`flash_buffer` is in `.bss`).
@@ -678,7 +708,8 @@ Erasing and programming 64 KB in one call keeps interrupts off for hundreds of m
 ### 14.1 During the download
 - `download_firmware()` calls **`watchdog_disable()`** first. A TLS handshake plus several seconds of rate-limited download, with long interrupt-off periods, would otherwise risk a watchdog reset mid-flash.
 - `clean_up()` calls **`watchdog_enable(2000, true)`** at the end.
-- Meanwhile `WatchdogSupervisor` keeps running and petting (harmless while the HW watchdog is off). `aliveTask` keeps its heartbeat because the OTA code yields often.
+- `WatchdogSupervisor` isn't told about the update. The TLS handshake keeps the CPU busy long enough that the low-priority `aliveTask` misses its 1.5 s deadline, so the supervisor reports a stall and stops petting for good. Nothing resets while the HW watchdog is off, but once `clean_up()` turns it back on, the board resets within 2 s whatever the code does next.
+- As a result, the first boot after an update prints a false `Previous boot crashed` (stalled task `Aliv`). See ch. 16.5.
 
 ### 14.2 The reboot
 `reset_system()` (`OS_manager.c:278`) → `WatchdogSupervisor_RequestReset()`:
@@ -690,7 +721,7 @@ On the next boot the app's `WatchdogSupervisor_HandleBootResetCause()` sees a wa
 
 ### 14.3 First boot of the new image
 In `OS_manager.c` (around lines 211–247), before starting the scheduler:
-1. `check_active_bank()` → logs "Running from Bank A/B".
+1. `check_active_bank()` (reads ATRANS1, not the metadata) → logs "Running from Bank A/B".
 2. Logs the compiled-in `FW_VERSION_STR`.
 3. If `metadata.version != FW_VERSION`, it rewrites the metadata with the new version. This happens only on mismatch, to avoid flash wear. The comment notes the field is kept "meaningful for the bootloader (future anti-rollback)".
 
@@ -718,26 +749,29 @@ So the version in metadata always describes the *running* image, and it's update
 
 ## 16. Known gaps, TODOs and suspicious spots
 
-Found while reading the code for this document. They're ordered by how likely they are to bite. Treat 16.1–16.4 as things to verify rather than settled facts: I traced them through the code but didn't reproduce them on hardware.
+Found while reading the code for this document. 16.1 is fixed and tested on hardware. The others are still open.
 
-### 16.1 The server always serves the Bank-B build, regardless of target bank
-`UploadImageToServer.sh` uploads `moduri_bank_B.bin`, and the device writes whatever it receives into the **inactive** bank. Starting from A that's correct: B.bin goes into B. But on the **next** update the device is running from B, so the inactive bank is A, and it writes the **B-linked image into Bank A**. The bootloader's `validate_bank(A)` passes (the reset vector `0x1022015d` is "in flash"), flips `active_bank` to A, sets VTOR to A and jumps to the reset vector, which is **in Bank B**. Net effect: metadata says A, while the CPU actually runs the *old* B code with a vector table taken from A. The update after that targets B, the bank the code is executing from.
+### 16.1 FIXED: the Bank B build was written into Bank A
+There used to be one image per bank, but the server always offered the Bank B build. The first update (A → B) was fine. The second one wrote the B-linked image into Bank A. The bootloader accepted it and jumped to its reset vector, which was **in Bank B**: the metadata said A, but the CPU ran the *old* code from B. The third update then erased Bank B while running from it, and hung at `0x24c000`.
 
-Nothing in the device or server pairs "target bank" with "image linked for that bank". Possible fixes:
-- serve two files (`firmware_A.bin`, `firmware_B.bin`) and have the device request the one matching `inactive_bank`, **or**
-- have the device (and/or bootloader) check that word 1 of the received image falls inside the target bank's address range before setting `update_pending`, **or**
-- build position-independent images (hard on Cortex-M with the SDK).
+The single-image layout (ch. 6) removes the cause. The bootloader also rejects images that aren't linked for the application window.
+
+Tested on a Pico 2 W with images whose contents differ almost completely: A → B → A → B, each time running the new version from the expected bank and writing `0x24c000` without a hang. Both banks matched the original files afterwards. An old B-linked image was rejected, and the board stayed on its current firmware.
 
 ### 16.2 TLS server authentication isn't enforced
-`MBEDTLS_SSL_VERIFY_OPTIONAL` plus never calling `mbedtls_ssl_get_verify_result()` (ch. 11.2) means any server at that IP with *any* certificate is accepted. Together with no image signature, anyone on the LAN who can answer at that IP can flash arbitrary code. The quickest fix is to switch to `MBEDTLS_SSL_VERIFY_REQUIRED`. The long-term fix is to sign images and verify the signature in the bootloader.
+`MBEDTLS_SSL_VERIFY_OPTIONAL` plus never calling `mbedtls_ssl_get_verify_result()` (ch. 11.2) means any server at that IP with *any* certificate is accepted. Together with no image signature, anyone on the LAN who can answer at that IP can flash arbitrary code. Switching to `MBEDTLS_SSL_VERIFY_REQUIRED` alone would break every update: mbedTLS 2.28 only compares the hostname with DNS names in the certificate, and ours only has an IP address. The certificate needs a DNS name (e.g. `moduri-ota`), and the same name must be passed to `mbedtls_ssl_set_hostname()`. The long-term fix is to sign images and verify the signature in the bootloader.
 
 ### 16.3 Range-resume duplicates the bytes that were still in the RAM buffer
-`total_received` counts only bytes **flushed to flash**, while `flash_buf_pos` can hold up to 64 KB more. `attempt_reconnect()` requests `Range: bytes=total_received-…` but **doesn't reset `flash_buf_pos`**. The resumed bytes get appended after the stale buffered ones, so those bytes appear twice and everything after them is shifted. The completion check (`total_received + flash_buf_pos >= expected_size`) then fires early. Usually this ends as "partial" (abort, safe), but if a read happens to end exactly on `expected_size` a corrupted image would be accepted. One-line fix: `flash_buf_pos = 0;` in `attempt_reconnect()` (or request from `total_received + flash_buf_pos` and keep the buffer).
+`total_received` counts only bytes **flushed to flash**, while `flash_buf_pos` can hold up to 64 KB more. `attempt_reconnect()` requests `Range: bytes=total_received-…` but **doesn't reset `flash_buf_pos`**. The resumed bytes get appended after the stale buffered ones, so those bytes appear twice and everything after them is shifted. The completion check (`total_received + flash_buf_pos >= expected_size`) then fires early. Usually this ends as "partial" (abort, safe), but if a read happens to end exactly on `expected_size` a corrupted image would be accepted. In practice this can't happen today, because `attempt_reconnect()` never succeeds. A full download only takes about 6 s, so the plan is to remove the resume code and start again from zero.
 
 ### 16.4 Weak validation + metadata recovery can boot a half-written bank
-`validate_bank()` only checks the first 8 bytes, and the OTA writes the bank front-to-back, so a partially downloaded bank "validates". Normally that's harmless: such a bank is never selected without `update_pending`. But if the metadata is lost (power cut in the erase→program window, or a corrupted magic), `find_valid_application()` prefers **A whenever A validates**, even if the board had been running from B and A is a half-written download. The same problem applies to the app-side recovery branch in `WiFi_UpdateState()`, which writes `active_bank = A` unconditionally. A CRC/hash over `app_size` bytes, stored by the app after download and checked by the bootloader, would close this. That's exactly what the unused `app_size`/`app_crc` fields are for.
+`validate_bank()` only checks the first 8 bytes, and the OTA writes the bank front-to-back, so a partially downloaded bank "validates". Normally that's harmless: such a bank is never selected without `update_pending`. But if the metadata is lost (power cut in the erase→program window, or a corrupted magic), `find_valid_application()` prefers **A whenever A validates**, even if the board had been running from B and A is a half-written download. (The app-side recovery branch in `WiFi_UpdateState()` had a similar problem. It now uses the bank it is really running from.) The bootloader also doesn't validate the active bank on a normal boot, or try the other one if it is bad. A CRC/hash over `app_size` bytes, stored by the app after download and checked by the bootloader, would close this. That's exactly what the unused `app_size`/`app_crc` fields are for.
 
 ### 16.5 Other observations
+- **No product ID.** The board downloads whatever the server offers, including another product's firmware.
+- **False crash report after an update.** The supervisor should be paused during the download, and planned reboots marked as planned (ch. 14.1).
+- **`cmd:5` always updates**, even to the same or an older version.
+- The last flash write isn't padded to a full 256-byte page.
 - **No rollback.** `boot_attempts` exists but nobody increments it. A typical design: the bootloader increments it on each boot of a "trial" image, the app clears it once healthy, and the bootloader reverts to the other bank after N failed attempts.
 - **No anti-rollback / version check.** `version` is written but never compared.
 - `write_to_flash()` always returns `true` and has no readback verification (TODO in code).
@@ -748,7 +782,6 @@ Nothing in the device or server pairs "target bank" with "image linked for that 
 - During OTA the HW watchdog is off, so a hang inside the download (e.g. a flash op with IRQs off) can only be recovered by a power cycle.
 - `flash_layout.h` still says "TODO - design the layout / values are placeholders".
 - `Bootloader/metadata.ld` is unused.
-- `output/analyze_binaries.sh` classifies flash symbols only up to `0x10200000`, so Bank B symbols would land in "outside ranges" (cosmetic).
 
 ---
 
@@ -761,12 +794,12 @@ Nothing in the device or server pairs "target bank" with "image linked for that 
 | `Common/FlashUtils/Include/fw_version.h` | Version numbers + encode/decode macros |
 | `Common/FlashUtils/Include/flash_operations.h` | API + XIP-vs-physical address warning |
 | `Common/FlashUtils/Source/flash_operations.c` | metadata read/write, `write_to_flash` (RAM-resident), `check_active_bank`, `check_current_fw_version` |
-| `Bootloader/main.c` | Bank selection, update application, jump |
+| `Bootloader/main.c` | Bank selection, update application, ATRANS mapping, jump |
 | `Bootloader/Source/initial_metadata.c` | Factory metadata → `metadata.bin` |
 | `Bootloader/bootloader.ld` | Bootloader in first 252 KB |
 | `Bootloader/CMakeLists.txt` | Builds `bootloader` + `metadata.bin` (objcopy of an object) |
-| `Application/application_bank_{A,B}.ld` | Same app, two link addresses |
-| `Application/CMakeLists.txt` | `create_moduri_target` ×2 |
+| `Application/application.ld` | Links the app for the application window (`0x10400000`) |
+| `Application/CMakeLists.txt` | `create_moduri_target`, UF2 at Bank A's physical address |
 | `Application/WiFi/Source/WiFi_main.c` | `cmd:5` → `UPDATE` → `WiFi_UpdateState()` |
 | `Application/WiFi/Source/WiFi_OTA_download.c` | TLS/HTTP download, flash streaming, resume |
 | `Application/WiFi/Include/WiFi_OTA_Config.h` | Server IP/port/path + pinned cert |
@@ -778,8 +811,8 @@ Nothing in the device or server pairs "target bank" with "image linked for that 
 | `Application/Misc/Include/Common.h` | `LOG` → `printf` when OTA enabled |
 | `Build.sh` | Builds all, copies to `output/` |
 | `Flash_Bootloader.sh` | Bootloader + `metadata.bin @ 0x1003F000` |
-| `Flash_Application.sh` | Both banks via OpenOCD |
-| `UploadImageToServer.sh` | `moduri_bank_B.bin` → `/var/www/html/firmware.bin` |
+| `Flash_Application.sh` | Writes `moduri.bin` to both banks via OpenOCD |
+| `UploadImageToServer.sh` | `moduri.bin` → `/var/www/html/firmware.bin` |
 | `Tools/GenerateOTACert.sh` | Self-signed cert + C string |
 | `Docs/OTA_Apache2_Setup.md` | Apache2 HTTPS + rate-limit setup |
 | `CentralApplication/*.py` (repo root) | Sends `cmd:5` / `cmd:6` |

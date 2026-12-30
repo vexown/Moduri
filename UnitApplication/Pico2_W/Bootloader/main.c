@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include "pico/stdlib.h"
 #include "hardware/platform_defs.h"
+#include "hardware/structs/qmi.h"
+#include "hardware/xip_cache.h"
 #include "flash_layout.h"
 #include "flash_operations.h"
 #include "metadata.h"
@@ -24,6 +26,7 @@
 /*******************************************************************************/
 static_assert((APP_BANK_A_START & 0xFFFF) == 0, "Bank A must be 64KB aligned");
 static_assert((APP_BANK_B_START & 0xFFFF) == 0, "Bank B must be 64KB aligned");
+static_assert(APP_BANK_SIZE <= 0x400000, "A bank must fit in one 4MB XIP window"); // window size: see flash_layout.h
 
 
 /*******************************************************************************/
@@ -59,8 +62,9 @@ bool validate_bank(uint32_t bank_start)
     /* Stack pointer should be in RAM */
     if (vector_table[0] < 0x20000000 || vector_table[0] > 0x20082000) return false;
     
-    /* Reset vector should be in flash */
-    if (vector_table[1] < 0x10000000 || vector_table[1] > 0x10400000) return false;
+    /* Reset vector should point into the XIP window the application is linked for. This also
+       rejects old images that were linked directly for Bank A or Bank B. */
+    if (vector_table[1] < APP_XIP_START || vector_table[1] >= (APP_XIP_START + APP_BANK_SIZE)) return false;
     
     return true;
 }
@@ -171,6 +175,41 @@ static inline void __set_MSP(uint32_t topOfMainStack)
     __asm volatile ("MSR msp, %0" : : "r" (topOfMainStack) : );
 }
 
+/*
+ * Makes the given bank visible at APP_XIP_START, where the application is linked.
+ *
+ * SIZE limits the window to one bank: an access past its end gives a bus error instead of silently
+ * reading the other bank. The XIP cache is virtually addressed (it doesn't know about ATRANS), so it has
+ * to be invalidated, otherwise it could return data cached from the previously mapped bank.
+ *
+ * Runs from RAM, so that we don't fetch code from flash while changing how flash is mapped. We only change
+ * window 1 and the bootloader runs from window 0, so it would probably be fine from flash too, but the datasheet
+ * doesn't say so. It says (4.4, p. 315) that reconfiguration other than the clock divisor needs the interface to be
+ * disabled for a moment, without saying if that includes ATRANS. We don't disable it, because the RP2350 boot ROM
+ * doesn't either: it runs from ROM and just writes the registers (pico-bootrom-rp2350, A4, commit c6cdb17,
+ * src/main/arm/varm_launch_image.c, s_varm_crit_ram_trash_verify_and_launch_flash_image()).
+ *
+ * "no_inline" matters: with plain __not_in_flash_func the compiler may inline this into jump_to_application(), which
+ * is in flash (pico-sdk 2.1.1, pico/platform/sections.h). Checked with arm-none-eabi-gcc 13.2.1 (13.2.rel1): it does
+ * so at -O2, not at -Og.
+ *
+ * References: RP2350 datasheet, RP-008373-DS-4, release 9 (19/11/2026)
+ *   - bus error past SIZE:                  12.14.4, p. 1143
+ *   - cache flush needed after a change:    12.14.4.2, p. 1144
+ *   - erratum E11 (XIP cache) is about the "clean" operation, we only invalidate:    D.10.1, p. 1365-1366
+ */
+static void __no_inline_not_in_flash_func(map_bank_to_app_window)(uint32_t app_bank_address)
+{
+    uint32_t bank_offset = app_bank_address - FLASH_BASE;
+
+    qmi_hw->atrans[APP_XIP_WINDOW] = ((APP_BANK_SIZE >> ATRANS_UNIT_SHIFT) << QMI_ATRANS1_SIZE_LSB) |
+                                     ((bank_offset >> ATRANS_UNIT_SHIFT) << QMI_ATRANS1_BASE_LSB);
+    __dsb(); // barrier: wait until the ATRANS write is done
+
+    xip_cache_invalidate_all();
+    __isb(); // barrier: drop instructions fetched before the change
+}
+
 static void jump_to_application(uint32_t app_bank_address)
 {
     /* Validate bank address */
@@ -188,11 +227,14 @@ static void jump_to_application(uint32_t app_bank_address)
     __dsb();
     __isb();
     
-    /* Set vector table location to the start of the specified bank */
-    scb_hw->vtor = app_bank_address;
+    /* From now on the selected bank is visible at APP_XIP_START */
+    map_bank_to_app_window(app_bank_address);
+
+    /* Set vector table location to the start of the application */
+    scb_hw->vtor = APP_XIP_START;
     
     /* Get application stack pointer and reset handler from vector table */
-    uint32_t *app_vector_table = (uint32_t *)app_bank_address;
+    uint32_t *app_vector_table = (uint32_t *)APP_XIP_START;
     uint32_t app_stack_pointer = app_vector_table[0];
     uint32_t app_reset_handler = app_vector_table[1];
     

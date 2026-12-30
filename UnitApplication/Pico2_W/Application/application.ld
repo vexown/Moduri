@@ -26,8 +26,15 @@
 
 MEMORY
 {
-    /* Application Banks for OTA */
-    APP_FLASH_BANK_A(rx)   : ORIGIN = 0x10040000, LENGTH = 1920K  
+    /* One image for both OTA banks. The application is always linked at 0x10400000. Before jumping here, the
+       bootloader sets up the flash interface (QMI) so that Bank A or Bank B appears at that address. This is
+       called address translation, see flash_layout.h for how it works and the datasheet references.
+
+       So this is a RUNTIME address, not a place in flash. Never load the ELF directly, write moduri.bin to a
+       bank instead (see Flash_Application.sh).
+
+       ORIGIN must match APP_XIP_START and LENGTH must match APP_BANK_SIZE, both in flash_layout.h. */
+    APP_FLASH(rx)  : ORIGIN = 0x10400000, LENGTH = 1920K
 
     RAM(rwx) : ORIGIN =  0x20000000, LENGTH = 512k
     SCRATCH_X(rwx) : ORIGIN = 0x20080000, LENGTH = 4k
@@ -40,7 +47,7 @@ SECTIONS
 {
     .flash_begin : {
         __flash_binary_start = .;
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
 
     /* The bootrom will enter the image at the point indicated in your
        IMAGE_DEF, which is usually the reset handler of your vector table.
@@ -103,7 +110,7 @@ SECTIONS
 
         *(.eh_frame*)
         . = ALIGN(4);
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
 
     /* Note the boot2 section is optional, and should be discarded if there is
        no reference to it *inside* the binary, as it is not called by the
@@ -121,7 +128,7 @@ SECTIONS
         __boot2_start__ = .;
         *(.boot2)
         __boot2_end__ = .;
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
 
     ASSERT(__boot2_end__ - __boot2_start__ <= 256,
         "ERROR: Pico second stage bootloader must be no more than 256 bytes in size")
@@ -132,18 +139,18 @@ SECTIONS
         . = ALIGN(4);
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.flashdata*)))
         . = ALIGN(4);
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
 
     .ARM.extab :
     {
         *(.ARM.extab* .gnu.linkonce.armextab.*)
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
 
     __exidx_start = .;
     .ARM.exidx :
     {
         *(.ARM.exidx* .gnu.linkonce.armexidx.*)
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
     __exidx_end = .;
 
     /* Machine inspectable binary information */
@@ -153,7 +160,7 @@ SECTIONS
     {
         KEEP(*(.binary_info.keep.*))
         *(.binary_info.*)
-    } > APP_FLASH_BANK_A
+    } > APP_FLASH
     __binary_info_end = .;
     . = ALIGN(4);
 
@@ -192,14 +199,14 @@ SECTIONS
 
         *(.jcr)
         . = ALIGN(4);
-    } > RAM AT> APP_FLASH_BANK_A
+    } > RAM AT> APP_FLASH
 
     .tdata : {
         . = ALIGN(4);
 		*(.tdata .tdata.* .gnu.linkonce.td.*)
         /* All data end */
         __tdata_end = .;
-    } > RAM AT> APP_FLASH_BANK_A
+    } > RAM AT> APP_FLASH
     PROVIDE(__data_end__ = .);
 
     /* __etext is (for backwards compatibility) the name of the .data init source pointer (...) */
@@ -243,7 +250,7 @@ SECTIONS
         *(.scratch_x.*)
         . = ALIGN(4);
         __scratch_x_end__ = .;
-    } > SCRATCH_X AT > APP_FLASH_BANK_A
+    } > SCRATCH_X AT > APP_FLASH
     __scratch_x_source__ = LOADADDR(.scratch_x);
 
     .scratch_y : {
@@ -251,7 +258,7 @@ SECTIONS
         *(.scratch_y.*)
         . = ALIGN(4);
         __scratch_y_end__ = .;
-    } > SCRATCH_Y AT > APP_FLASH_BANK_A
+    } > SCRATCH_Y AT > APP_FLASH
     __scratch_y_source__ = LOADADDR(.scratch_y);
 
     /* .stack*_dummy section doesn't contains any symbols. It is only
@@ -275,7 +282,7 @@ SECTIONS
     .flash_end : {
         KEEP(*(.embedded_end_block*))
         PROVIDE(__flash_binary_end = .);
-    } > APP_FLASH_BANK_A =0xaa
+    } > APP_FLASH =0xaa
 
     /* stack limit is poorly named, but historically is maximum heap ptr */
     __StackLimit = ORIGIN(RAM) + LENGTH(RAM);

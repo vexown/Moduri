@@ -381,15 +381,10 @@ echo "Build complete."
 
 echo "Copying output files..."
 
-cp -v ./Application/moduri_bank_A.elf     ../output
-cp -v ./Application/moduri_bank_A.elf.map ../output
-cp -v ./Application/moduri_bank_A.uf2     ../output
-cp -v ./Application/moduri_bank_A.bin     ../output
-
-cp -v ./Application/moduri_bank_B.elf     ../output
-cp -v ./Application/moduri_bank_B.elf.map ../output
-cp -v ./Application/moduri_bank_B.uf2     ../output
-cp -v ./Application/moduri_bank_B.bin     ../output
+cp -v ./Application/moduri.elf     ../output
+cp -v ./Application/moduri.elf.map ../output
+cp -v ./Application/moduri.uf2     ../output
+cp -v ./Application/moduri.bin     ../output
 
 cp -v ./Bootloader/bootloader.elf ../output
 cp -v ./Bootloader/bootloader.elf.map ../output

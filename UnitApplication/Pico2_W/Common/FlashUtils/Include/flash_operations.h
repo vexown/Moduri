@@ -85,7 +85,9 @@ bool write_to_flash(uint32_t flash_offset, const uint8_t *data, size_t length);
 /* 
  * Function: check_active_bank
  * 
- * Description: Check which bank the application is running from based on the metadata from flash
+ * Description: Check which bank the application is running from. This reads the address translation that is
+ * actually in effect (ATRANS), not the metadata, so it is correct even if the metadata is damaged.
+ * Only meaningful in the application, the bootloader itself doesn't run from a bank.
  * 
  * Parameters:
  *   - none

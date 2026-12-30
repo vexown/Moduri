@@ -25,7 +25,7 @@ set(APP_SOURCES
     ${DRIVERS_SOURCE_FILES}
 )
 
-# Helper function to create a moduri target for a given bank
+# Helper function to create a moduri target with a given linker script
 function(create_moduri_target target_name linker_script)
 
     add_executable(${target_name}
@@ -136,12 +136,34 @@ function(create_moduri_target target_name linker_script)
     # Use the provided custom linker script for this target
     pico_set_linker_script(${target_name} ${CMAKE_CURRENT_SOURCE_DIR}/${linker_script})
 
-    # Add extra outputs specific to the Pico SDK
-    pico_add_extra_outputs(${target_name})
+    # Extra outputs. We don't use pico_add_extra_outputs() because it also creates HEX and UF2 files with the
+    # link address (0x10400000). That address only exists after the bootloader maps a bank there. Our flash is 4MB
+    # (PICO_FLASH_SIZE_BYTES in pico2_w.h, pico-sdk 2.1.1), so 0x10400000 is just past its end. UF2 writes there wrap
+    # back to the beginning of flash (RP2350 datasheet, RP-008373-DS-4, release 9, 5.5.2, p. 366), which is where the
+    # bootloader is.
+    pico_add_dis_output(${target_name})
+    pico_add_bin_output(${target_name})
+    pico_add_map_output(${target_name})
+    target_compile_definitions(${target_name} PRIVATE PICO_TARGET_NAME="${target_name}")
+
+    # UF2 made from the .bin, with the real flash address of Bank A (APP_BANK_A_START in flash_layout.h).
+    # Based on pico_add_uf2_output() in pico-sdk 2.1.1 (tools/CMakeLists.txt), which runs the same command on the ELF.
+    # Differences:
+    #   - a .bin has no addresses inside, so --offset gives the address (see "picotool help uf2 convert", v2.1.1)
+    #   - no --abs-block. It works around erratum E10, which only matters with a partition table, and we don't have
+    #     one. It would also erase the last block of flash, which is in Bank B (RP2350 datasheet, RP-008373-DS-4,
+    #     release 9, erratum RP2350-E10, p. 1351)
+    # Checked: the UF2 contains exactly moduri.bin, starting at 0x10040000. Not tested on hardware, we flash over SWD.
+    pico_init_picotool()
+    if(picotool_FOUND)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND picotool uf2 convert --quiet ${target_name}.bin ${target_name}.uf2 --offset 0x10040000 --family rp2350-arm-s
+            VERBATIM
+        )
+    endif()
 endfunction()
 
-# Create two targets: one for Bank A and one for Bank B
-create_moduri_target(moduri_bank_A "application_bank_A.ld")
-create_moduri_target(moduri_bank_B "application_bank_B.ld")
+# One image for both banks, the bootloader maps the active bank to the address it is linked for
+create_moduri_target(moduri "application.ld")
 
 message("########## Application/Standard CMakeLists.txt - end ##########")

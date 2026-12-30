@@ -1,5 +1,6 @@
 
 #include <string.h>
+#include "hardware/structs/qmi.h"
 #include "flash_operations.h"
 #include "flash_layout.h"
 #include "metadata.h"
@@ -77,10 +78,7 @@ bool __not_in_flash_func(write_to_flash)(uint32_t flash_offset, const uint8_t *d
      * fetches never touch XIP while flash_range_erase/flash_range_program are running.
      * The SDK's flash_range_erase and flash_range_program are already in .time_critical
      * (SRAM); putting write_to_flash there as well means the entire critical path is
-     * RAM-resident. This was done to chase a deterministic OTA hang at Bank B sector
-     * 0x24c000 on the 3rd consecutive OTA, where the bank being erased shares low
-     * address bits with Bank A's copy of write_to_flash and could plausibly alias in
-     * the XIP cache during erase/cache-flush.
+     * RAM-resident.
      *
      * Save and disable interrupts during flash operations.
      * This is important on the RP2350 because:
@@ -127,32 +125,17 @@ bool __not_in_flash_func(write_to_flash)(uint32_t flash_offset, const uint8_t *d
 
 uint8_t check_active_bank(void)
 {
-    uint8_t active_bank;
+    /* The bootloader pointed our XIP window at the bank we are running from, so ask the hardware.
+       BASE is the physical flash offset in units of 4KB, see flash_layout.h for the datasheet references. */
+    uint32_t atrans = qmi_hw->atrans[APP_XIP_WINDOW];
+    uint32_t bank_offset = ((atrans & QMI_ATRANS1_BASE_BITS) >> QMI_ATRANS1_BASE_LSB) << ATRANS_UNIT_SHIFT;
 
-    boot_metadata_t current_metadata;
-    if (read_metadata_from_flash(&current_metadata)) 
-    {
-        if (current_metadata.active_bank == BANK_A)
-        {
-            active_bank = BANK_A;
-        }
-        else if(current_metadata.active_bank == BANK_B)
-        {
-            active_bank = BANK_B;
-        }
-        else
-        {
-            active_bank = INVALID_BANK; // Invalid active bank value in metadata, set to error value
-        }
-    }
-    else
-    {
-        active_bank = INVALID_BANK; // Failed to read metadata from flash: invalid magic number or corrupted data, set to error value
-    }
+    if (bank_offset == APP_BANK_A_OFFSET) return BANK_A;
+    if (bank_offset == APP_BANK_B_OFFSET) return BANK_B;
 
-    /* If active_bank is set to 0xFF, it indicates an error state.
+    /* Window doesn't point at any bank (e.g. not started by our bootloader).
        Downstream code should handle this scenario appropriately. */
-    return active_bank;
+    return INVALID_BANK;
 }
 
 uint32_t check_current_fw_version(void)
