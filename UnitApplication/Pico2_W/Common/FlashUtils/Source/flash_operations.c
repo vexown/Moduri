@@ -16,6 +16,9 @@ bool read_metadata_from_flash(boot_metadata_t *ram_metadata)
         /* No valid metadata found */
         return false;
     }
+
+    /* If the active bank is some invalid value, don't bother reading the metadata - it somehow got damaged even though magic is OK */
+    if (flash_metadata->active_bank != BANK_A && flash_metadata->active_bank != BANK_B) return false;
     
     /* Copy metadata to RAM */
     memcpy(ram_metadata, flash_metadata, sizeof(boot_metadata_t));
@@ -72,10 +75,15 @@ bool write_metadata_to_flash(const boot_metadata_t *ram_metadata)
     return true;
 }
 
-bool __not_in_flash_func(write_to_flash)(uint32_t flash_offset, const uint8_t *data, size_t length)
+bool __no_inline_not_in_flash_func(write_to_flash)(uint32_t flash_offset, const uint8_t *data, size_t length)
 {
-    /* This function is placed in SRAM (via __not_in_flash_func) so that its instruction
+    /* flash_range_program() only takes multiples of 256 bytes (RP2350 datasheet, RP-008373-DS-4, release 9, 5.4.8.11, p. 356) */
+    if ((flash_offset % FLASH_PAGE_SIZE) != 0 || (length % FLASH_PAGE_SIZE) != 0) return false;
+
+    /* This function is placed in SRAM so that its instruction
      * fetches never touch XIP while flash_range_erase/flash_range_program are running.
+     * "no_inline" matters: with plain __not_in_flash_func the compiler may inline it into a caller that is
+     * in flash (pico-sdk 2.1.1, pico/platform/sections.h).
      * The SDK's flash_range_erase and flash_range_program are already in .time_critical
      * (SRAM); putting write_to_flash there as well means the entire critical path is
      * RAM-resident.
@@ -120,7 +128,7 @@ bool __not_in_flash_func(write_to_flash)(uint32_t flash_offset, const uint8_t *d
      */
     restore_interrupts(ints);
     
-    return true; // All the operations are void functions, so no error checking is done, we always return true (TODO - maybe add readback verification?)
+    return true; // The SDK functions don't report errors. After an update, check_image() reads the whole image back.
 }
 
 uint8_t check_active_bank(void)
@@ -136,21 +144,4 @@ uint8_t check_active_bank(void)
     /* Window doesn't point at any bank (e.g. not started by our bootloader).
        Downstream code should handle this scenario appropriately. */
     return INVALID_BANK;
-}
-
-uint32_t check_current_fw_version(void)
-{
-    uint32_t current_version = 0;
-
-    boot_metadata_t current_metadata;
-    if (read_metadata_from_flash(&current_metadata)) 
-    {
-        current_version = current_metadata.version;
-    }
-    else
-    {
-        current_version = 0xFFFFFFFF; // Failed to read metadata from flash: invalid magic number or corrupted data, set to error value
-    }
-
-    return current_version;
 }

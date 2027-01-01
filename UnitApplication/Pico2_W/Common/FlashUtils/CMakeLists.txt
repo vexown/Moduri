@@ -2,6 +2,7 @@ message("########## FlashUtils CMakeLists.txt - start ##########")
 
 add_library(flash_utils
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/flash_operations.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/image_check.c
 )
 
 target_link_libraries(flash_utils PRIVATE

@@ -31,6 +31,7 @@
 /* Project includes */
 #include "flash_operations.h"
 #include "flash_layout.h"
+#include "image_header.h"
 #include "WiFi_OTA_download.h"
 #include "WiFi_TCP.h"
 #include "WiFi_Common.h"
@@ -71,6 +72,9 @@ static TickType_t timeout_value;
 
 /* Flag to indicate whether the HTTP headers have been processed. This is used to determine if the Content-Length header has been read and parsed. */
 static bool http_headers_processed;
+
+/* Flag to indicate whether the image header of the new firmware was checked. Nothing is written to flash before that. */
+static bool image_header_checked;
 
 /* Determines which bank we should download the new firmware to. We will always download to the inactive bank. */
 static uint8_t inactive_bank;
@@ -208,7 +212,7 @@ int download_firmware(void)
     mbedtls_entropy_context entropy_context;
 
     /* Flash variables */
-    static uint8_t flash_buffer[CHUNK_SIZE];
+    static uint8_t flash_buffer[CHUNK_SIZE] __attribute__((aligned(4))); // aligned, because we also read the image header from it
 
     /******************************* Initialization *******************************/
 
@@ -220,6 +224,7 @@ int download_firmware(void)
     total_received = 0;
     flash_buf_pos = 0;
     http_headers_processed = false;
+    image_header_checked = false;
     header_buf_pos = 0;
     reconnect_attempts = 0;
 
@@ -405,8 +410,12 @@ int download_firmware(void)
     /* Check if we received all the expected data */
     if (total_received == expected_size) 
     {
-        LOG("Firmware download completed successfully: %zu bytes\n", total_received);
-        result = 0;  // Success
+        LOG("Firmware download completed: %zu bytes\n", total_received);
+
+        /* Read the whole image back from flash and check it. This covers both the download and the flash writes. */
+        image_status_t image_status = check_image((inactive_bank == BANK_A) ? APP_BANK_A_START : APP_BANK_B_START);
+        LOG("New firmware check: %s\n", image_status_text(image_status));
+        if (image_status == IMAGE_OK) result = 0;  // Success
     } 
     else if (total_received > 0) 
     {
@@ -679,9 +688,9 @@ static int process_http_response_headers(const uint8_t *pp_decrypted_data_buffer
                         header_buf_pos = 0; // Reset buffer position on error
                         return -1;
                     }
-                    else if (content_length == 0)
+                    else if (content_length <= IMAGE_HEADER_SIZE_BYTES)
                     {
-                        LOG("Error: Content-Length is zero in 200 OK response\n");
+                        LOG("Error: Content-Length (%zu) is too small for a firmware image\n", content_length);
                         header_buf_pos = 0; // Reset buffer position on error
                         return -1;
                     }
@@ -798,6 +807,21 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
                 decrypted_data_pos += copy_size; // same for the decrypted data buffer
 
                 num_of_firmware_bytes_left -= copy_size; // reduce the remaining bytes to process by the number of bytes copied
+
+                /* The image header comes first. Check it as soon as it is complete, so that a wrong image is refused
+                 * before we erase anything (the buffer is much bigger than the header). */
+                if (!image_header_checked && flash_buf_pos >= IMAGE_HEADER_SIZE_BYTES)
+                {
+                    const image_header_t *image_header = (const image_header_t *)p_flash_buffer;
+                    image_status_t header_status = check_image_header(image_header);
+                    if (header_status == IMAGE_OK && image_header->image_size_bytes != expected_size) header_status = IMAGE_BAD_SIZE;
+                    if (header_status != IMAGE_OK)
+                    {
+                        LOG("New firmware refused before writing to flash: %s\n", image_status_text(header_status));
+                        return -1;
+                    }
+                    image_header_checked = true;
+                }
                 
                 /* We accumulate the decrypted firmware data in the flash buffer until it is full. If we have less than a full chunk,
                  * we exit the loop on after processing all available firmware bytes and return to the main loop to read more data from the socket. */

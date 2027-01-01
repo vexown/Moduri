@@ -44,12 +44,12 @@
  * @brief Reads bootloader metadata from flash memory into RAM
  *
  * This function reads the boot metadata structure from the flash memory's boot config sector
- * into a RAM copy. It validates the metadata by checking for a magic number.
+ * into a RAM copy. It validates the metadata by checking the magic number and the active bank.
  *
  * @param ram_metadata Pointer to a boot_metadata_t structure in RAM (to store the read metadata)
  * 
  * @return true if valid metadata was read successfully
- * @return false if metadata was invalid (magic number mismatch)
+ * @return false if metadata was invalid (wrong magic number or a bank that doesn't exist)
  */
 bool read_metadata_from_flash(boot_metadata_t *ram_metadata);
 
@@ -75,10 +75,10 @@ bool write_metadata_to_flash(const boot_metadata_t *ram_metadata);
  * Because the flash is mapped into the address space via an XIP (Execute-In-Place) interface,
  * special precautions are needed to safely perform write and erase operations.
  * 
- * @param flash_offset Flash address offset where data will be written
+ * @param flash_offset Flash address offset where data will be written (multiple of 256)
  * @param data Pointer to the data buffer that will be written to flash
- * @param length Number of bytes to write
- * @return true if successful, false otherwise
+ * @param length Number of bytes to write (multiple of 256)
+ * @return true if written (not read back), false if flash_offset or length is not a multiple of 256
  */
 bool write_to_flash(uint32_t flash_offset, const uint8_t *data, size_t length);
 
@@ -98,20 +98,5 @@ bool write_to_flash(uint32_t flash_offset, const uint8_t *data, size_t length);
  *   - 0xFF if invalid bank (error)
  */
 uint8_t check_active_bank(void);
-
-/**
- * Function: check_current_fw_version
- * 
- * Description: Check the current firmware version from the metadata in flash
- * 
- * Parameters:
- *   - none
- * 
- * Returns: uint32_t
- *   - Current firmware version (currently just incremented on each update. TODO - come up with a better versioning scheme)
- */
-uint32_t check_current_fw_version(void);
-
-bool validate_app_image(uint32_t addr);
 
 #endif // FLASH_OPERATIONS_H

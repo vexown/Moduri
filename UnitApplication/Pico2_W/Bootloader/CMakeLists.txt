@@ -43,7 +43,7 @@ add_custom_command(
     COMMAND ${CMAKE_OBJCOPY} -O binary                # Use objcopy to create binary...
             $<TARGET_OBJECTS:metadata_obj>            # ...from the source object file...  
             ${CMAKE_CURRENT_BINARY_DIR}/metadata.bin  # ...to the output binary file
-    DEPENDS metadata_obj                              # CMake - Dependency on object file (rebuild if object file changes)
+    DEPENDS metadata_obj $<TARGET_OBJECTS:metadata_obj> # CMake - Dependency on the target and its object file (the target alone doesn't trigger a rebuild when the file changes)
     COMMENT "Generating metadata binary"              # CMake - Output message
 )
 

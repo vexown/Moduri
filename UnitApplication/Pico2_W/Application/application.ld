@@ -49,6 +49,15 @@ SECTIONS
         __flash_binary_start = .;
     } > APP_FLASH
 
+    /* 512 bytes at the start of the image, see image_header.h. The vector table comes right after it, and the
+       bootloader expects it there. Aligning .text to 512 bytes keeps VTOR happy (also explained in image_header.h).
+       We use KEEP because from application's image perspective this section is unused - only bootloader and our scripts use it */
+    .image_header : {
+        KEEP (*(.image_header))
+    } > APP_FLASH
+
+    ASSERT(SIZEOF(.image_header) == 512, "ERROR: The image header must be exactly 512 bytes")
+
     /* The bootrom will enter the image at the point indicated in your
        IMAGE_DEF, which is usually the reset handler of your vector table.
 
@@ -59,7 +68,7 @@ SECTIONS
        cold boot.
     */
 
-    .text : {
+    .text : ALIGN(512) {
         __logical_binary_start = .;
         KEEP (*(.vectors))
         KEEP (*(.binary_info_header))

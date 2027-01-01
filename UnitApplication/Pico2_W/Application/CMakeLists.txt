@@ -17,6 +17,7 @@ add_subdirectory(PIO)
 # Aggregate all application source files into a single list
 set(APP_SOURCES
     ${MAIN_SOURCE} 
+    ${CMAKE_CURRENT_SOURCE_DIR}/image_header.c
     ${OS_SOURCE_FILES}
     ${MISC_SOURCE_FILES}
     ${WIFI_SOURCE_FILES}
@@ -24,6 +25,9 @@ set(APP_SOURCES
     ${HAL_SOURCE_FILES}
     ${DRIVERS_SOURCE_FILES}
 )
+
+# Needed for Tools/fill_image_header.py
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # Helper function to create a moduri target with a given linker script
 function(create_moduri_target target_name linker_script)
@@ -143,6 +147,16 @@ function(create_moduri_target target_name linker_script)
     # bootloader is.
     pico_add_dis_output(${target_name})
     pico_add_bin_output(${target_name})
+
+    # Fill in the size and the SHA-256 in the image header of the .bin (see image_header.h). Post-build commands run in
+    # the order they are added, so this has to stay after pico_add_bin_output() and before the UF2 is made.
+    set(FILL_IMAGE_HEADER_SCRIPT ${PROJECT_SOURCE_DIR}/Tools/fill_image_header.py)
+    add_custom_command(TARGET ${target_name} POST_BUILD
+        COMMAND ${Python3_EXECUTABLE} ${FILL_IMAGE_HEADER_SCRIPT} ${target_name}.bin
+        VERBATIM
+    )
+    set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS ${FILL_IMAGE_HEADER_SCRIPT}) # relink if the script changes
+
     pico_add_map_output(${target_name})
     target_compile_definitions(${target_name} PRIVATE PICO_TARGET_NAME="${target_name}")
 

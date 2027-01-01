@@ -348,9 +348,6 @@ static void WiFi_UpdateState(void)
             /* Attempt to recover by erasing the metadata and writing a clean one */
             current_metadata.magic = BOOT_METADATA_MAGIC;
             current_metadata.active_bank = check_active_bank(); // the bank we are running from, the new image is in the other one
-            current_metadata.version = FW_VERSION;
-            current_metadata.app_size = 0;
-            current_metadata.app_crc = 0;
             current_metadata.update_pending = true;
             current_metadata.boot_attempts = 0;
 

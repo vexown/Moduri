@@ -12,14 +12,11 @@
 #define BANK_B 1
 #define INVALID_BANK 0xFF
 
-/* Metadata structure */
+/* Metadata structure. The version and size of an image are in its own header, see image_header.h */
 typedef struct 
 {
     uint32_t magic;           // Magic number for validation
     uint8_t active_bank;      // 0 = Bank A, 1 = Bank B
-    uint32_t version;         // Firmware version
-    uint32_t app_size;        // Size of application
-    uint32_t app_crc;         // CRC of application
     bool update_pending;      // Update requested flag
     uint8_t boot_attempts;    // Number of boot attempts
 } boot_metadata_t;

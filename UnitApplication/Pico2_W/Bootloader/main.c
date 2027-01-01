@@ -9,6 +9,7 @@
 #include "hardware/xip_cache.h"
 #include "flash_layout.h"
 #include "flash_operations.h"
+#include "image_header.h"
 #include "metadata.h"
 
 /*******************************************************************************/
@@ -33,108 +34,101 @@ static_assert(APP_BANK_SIZE <= 0x400000, "A bank must fit in one 4MB XIP window"
 /*                             PRIVATE VARIABLES                               */
 /*******************************************************************************/
 /* RAM copy of metadata */
-static boot_metadata_t ram_current_metadata = 
-{
-    .magic = 0xFFFFFFFF, // Set to invalid value initially
-    .active_bank = BANK_A,
-    .version = 0,
-    .app_size = 0,
-    .app_crc = 0,
-    .update_pending = false,
-    .boot_attempts = 0
-};
+static boot_metadata_t ram_current_metadata;
 
 /*******************************************************************************/
 /*                        PRIVATE FUNCTION DECLARATIONS                        */
 /*******************************************************************************/
 
-/**
- * @brief Validates a bank by checking the vector table (stack pointer and reset handler)
- * @param bank_start Start address of the bank to validate
- * @return true if bank is valid, false otherwise
- */
-bool validate_bank(uint32_t bank_start)
+/* XIP address of a bank */
+static uint32_t bank_address(uint8_t bank)
 {
-    /* TODO - this has only basic validation, add more checks such as CRC, signature, etc. */
-    /* Check vector table */
-    const uint32_t* vector_table = (const uint32_t*)bank_start;
-    
-    /* Stack pointer should be in RAM */
-    if (vector_table[0] < 0x20000000 || vector_table[0] > 0x20082000) return false;
-    
-    /* Reset vector should point into the XIP window the application is linked for. This also
-       rejects old images that were linked directly for Bank A or Bank B. */
-    if (vector_table[1] < APP_XIP_START || vector_table[1] >= (APP_XIP_START + APP_BANK_SIZE)) return false;
-    
-    return true;
+    return (bank == BANK_A) ? APP_BANK_A_START : APP_BANK_B_START;
 }
 
-/**
- * @brief Looks for a valid application based on the metadata stored in flash, attempts to recover if metadata is invalid
- * @return true if a valid application was found, false otherwise
- */
-bool find_valid_application(void)
+static uint8_t other_bank(uint8_t bank)
 {
-    /* TODO - this has only basic validation, add more checks such as CRC, signature, etc. */
-    /* First try to read existing metadata */
-    if (read_metadata_from_flash(&ram_current_metadata)) 
-    {
-        return true;  /* Valid metadata found */
-    }
-
-    /* No valid metadata - try to recover */
-    if (validate_bank(APP_BANK_A_START)) 
-    {
-        /* Bank A seems valid - create new metadata and update it in flash */
-        ram_current_metadata.magic = BOOT_METADATA_MAGIC;
-        ram_current_metadata.active_bank = BANK_A;
-        ram_current_metadata.version = 0;  /* Start from 0 */
-        ram_current_metadata.boot_attempts = 0;
-        
-        return write_metadata_to_flash(&ram_current_metadata);
-    }
-    
-    if (validate_bank(APP_BANK_B_START)) 
-    {
-        /* Bank B seems valid - create new metadata and update it in flash */
-        ram_current_metadata.magic = BOOT_METADATA_MAGIC;
-        ram_current_metadata.active_bank = BANK_B;
-        ram_current_metadata.version = 0;  /* Start from 0 */
-        ram_current_metadata.boot_attempts = 0;
-        
-        return write_metadata_to_flash(&ram_current_metadata);
-    }
-
-    /* No valid banks found */
-    return false;
+    return (bank == BANK_A) ? BANK_B : BANK_A;
 }
 
-/**
- * @brief Handles a pending firmware update by validating and switching banks
- * @return true if update handled successfully, false if error occurred
- */
-static bool handle_pending_update(void)
+/* Full check of a bank, including the SHA-256 */
+static bool is_bank_valid(uint8_t bank)
 {
-    /* Get the inactive bank address */
-    uint32_t inactive_bank = (ram_current_metadata.active_bank == BANK_A) ? APP_BANK_B_START : APP_BANK_A_START;
-    
-    /* TODO - add version checking, integrity and auth checks etc. */
-    /* Validate the inactive bank (where update should be) */
-    if (!validate_bank(inactive_bank)) 
+    uint64_t start_us = time_us_64();
+    image_status_t status = check_image(bank_address(bank));
+    uint32_t duration_us = (uint32_t)(time_us_64() - start_us);
+    (void)duration_us; // only used by LOG, which is empty in release builds
+
+    LOG("Bank %c: %s (checked in %lu us)\n", (bank == BANK_A) ? 'A' : 'B', image_status_text(status), (unsigned long)duration_us);
+
+    return (status == IMAGE_OK);
+}
+
+/*
+ * Chooses a bank when the metadata is damaged, so we don't know which one was active. If both are valid, take the higher
+ * version: it is either the one that was running or a new one that was just downloaded.
+ * Assumption: updates normally go to a higher version. After going back to an older one this picks the wrong bank, but
+ * still one with a valid image.
+ */
+static uint8_t choose_bank_without_metadata(void)
+{
+    bool is_a_valid = is_bank_valid(BANK_A);
+    bool is_b_valid = is_bank_valid(BANK_B);
+
+    if (is_a_valid && is_b_valid)
     {
-        /* Update validation failed - clear pending flag and keep current bank */
+        uint32_t version_a = ((const image_header_t *)APP_BANK_A_START)->version;
+        uint32_t version_b = ((const image_header_t *)APP_BANK_B_START)->version;
+        return (version_b > version_a) ? BANK_B : BANK_A;
+    }
+
+    if (is_a_valid) return BANK_A;
+    if (is_b_valid) return BANK_B;
+    return INVALID_BANK;
+}
+
+/*
+ * Chooses the bank to boot, checks it and corrects the metadata if needed.
+ * Returns BANK_A or BANK_B, or INVALID_BANK if there is no valid image in any bank.
+ */
+static uint8_t select_bank(void)
+{
+    uint8_t bank;
+    bool is_metadata_valid = read_metadata_from_flash(&ram_current_metadata);
+
+    if (is_metadata_valid)
+    {
+        /* After an update the new image is in the bank that wasn't active */
+        bank = ram_current_metadata.active_bank;
+        if (ram_current_metadata.update_pending) bank = other_bank(bank);
+        LOG("Metadata: active bank %c, update pending: %d\n", (ram_current_metadata.active_bank == BANK_A) ? 'A' : 'B', ram_current_metadata.update_pending);
+
+        /* If this bank is bad, the other one is our only chance */
+        if (!is_bank_valid(bank))
+        {
+            bank = other_bank(bank);
+            if (!is_bank_valid(bank)) bank = INVALID_BANK;
+        }
+    }
+    else
+    {
+        LOG("Metadata is damaged, checking both banks\n");
+        bank = choose_bank_without_metadata();
+    }
+
+    if (bank == INVALID_BANK) return INVALID_BANK;
+
+    /* Only write when something changed, a normal boot doesn't touch the flash */
+    if (!is_metadata_valid || ram_current_metadata.update_pending || ram_current_metadata.active_bank != bank)
+    {
+        ram_current_metadata.magic = BOOT_METADATA_MAGIC;
+        ram_current_metadata.active_bank = bank;
         ram_current_metadata.update_pending = false;
         ram_current_metadata.boot_attempts = 0;
-        return write_metadata_to_flash(&ram_current_metadata);
+        (void)write_metadata_to_flash(&ram_current_metadata); // the chosen bank is valid, so boot it even if this fails
     }
 
-    /* Update is valid - switch banks */
-    ram_current_metadata.active_bank = (ram_current_metadata.active_bank == BANK_A) ? BANK_B : BANK_A;
-    ram_current_metadata.update_pending = false;
-    ram_current_metadata.boot_attempts = 0;
-    
-    /* Save new metadata */
-    return write_metadata_to_flash(&ram_current_metadata);
+    return bank;
 }
 
 /**
@@ -230,11 +224,11 @@ static void jump_to_application(uint32_t app_bank_address)
     /* From now on the selected bank is visible at APP_XIP_START */
     map_bank_to_app_window(app_bank_address);
 
-    /* Set vector table location to the start of the application */
-    scb_hw->vtor = APP_XIP_START;
+    /* The vector table of the application comes right after the image header */
+    scb_hw->vtor = APP_XIP_START + IMAGE_HEADER_SIZE_BYTES;
     
     /* Get application stack pointer and reset handler from vector table */
-    uint32_t *app_vector_table = (uint32_t *)APP_XIP_START;
+    uint32_t *app_vector_table = (uint32_t *)(APP_XIP_START + IMAGE_HEADER_SIZE_BYTES);
     uint32_t app_stack_pointer = app_vector_table[0];
     uint32_t app_reset_handler = app_vector_table[1];
     
@@ -258,36 +252,17 @@ int main()
 {
     stdio_init_all();
 
-    LOG("Bootloader started - looking for valid application...\n");
-    if (!find_valid_application()) // TODO - add authentication and integrity checks
+    LOG("Bootloader started - looking for a valid application...\n");
+    uint8_t bank = select_bank();
+    if (bank == INVALID_BANK)
     {
         LOG("No valid application found - entering recovery mode\n");
         //enter_recovery_mode(); TODO - implement recovery mode
         while(1) tight_loop_contents(); // For now, just loop forever
     }
 
-    LOG("Valid application found - checking for pending update...\n");
-    if (ram_current_metadata.update_pending) // TODO - add version checks, anti-rollback, etc.
-    {
-        LOG("Pending update found - applying update...\n");
-        handle_pending_update();
-    }
-    else
-    {
-        LOG("No pending update - booting application...\n");
-    }
-    
-    LOG("Jumping to application...\n");
-    if (ram_current_metadata.active_bank == BANK_A) 
-    {
-        LOG("Going to Bank A\n");
-        jump_to_application(APP_BANK_A_START);
-    } 
-    else 
-    {
-        LOG("Going to Bank B\n");
-        jump_to_application(APP_BANK_B_START);
-    }
+    LOG("Jumping to the application in Bank %c\n", (bank == BANK_A) ? 'A' : 'B');
+    jump_to_application(bank_address(bank));
 
     /* Should never reach here */
     while (1) 
