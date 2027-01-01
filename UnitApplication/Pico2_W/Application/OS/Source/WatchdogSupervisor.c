@@ -55,6 +55,26 @@
  * healthy uptime). */
 #define HEALTHY_UPTIME_MS 			((uint32_t)60000)
 
+/* Longest time a firmware update may take before the supervisor gives up and
+ * lets the watchdog reset the board. Pragmatic value, chosen so that the
+ * timeouts in WiFi_OTA_download.c expire first. Calculation:
+ *   15 s  HANDSHAKE_TIMEOUT_MS
+ * + 14 s  download: MAX_FIRMWARE_SIZE (1 MB) / 75 KB/s (server rate limit, Docs/OTA_Apache2_Setup.md)
+ * + 30 s  READ_TIMEOUT_MS, if the server goes silent at the very end
+ * = 59 s */
+#define UPDATE_TIME_LIMIT_MS 		((uint32_t)60000)
+
+/* Written to scratch[0] before a planned restart, so the next boot knows that it
+ * was not a crash. scratch[0] is used for two things:
+ *   0 to MAX_WATCHDOG_RESETS   the counter: how many watchdog resets so far
+ *   PLANNED_RESET_MARKER       the last restart was planned
+ * The marker must be a value that the counter never reaches. This code would work
+ * with any such value, e.g. 0x12345678, but older firmware doesn't know about the
+ * marker. It takes the value for a count, adds 1, and halts the board if the
+ * result is MAX_WATCHDOG_RESETS or more. 0xFFFFFFFF + 1 wraps to 0, so older
+ * firmware still boots. */
+#define PLANNED_RESET_MARKER 		((uint32_t)0xFFFFFFFF)
+
 /*******************************************************************************/
 /*                             STATIC VARIABLES                                */
 /*******************************************************************************/
@@ -79,6 +99,17 @@ static TickType_t s_bootTick          = 0;
 static bool       s_decayCleared      = false;
 static bool       s_stalled           = false;
 
+/* Firmware update state. Written by the task that runs the update, read by the
+ * supervisor. The start time comes from the hardware timer, because the RTOS
+ * clock falls behind during an update. Interrupts are off during each flash
+ * write, for up to 272 ms (datasheet maximum, see WiFi_OTA_download.c), and only
+ * one 1 ms tick can wait in that time: PENDSTSET is a single bit (RP2350
+ * datasheet, RP-008373-DS-4, release 9, ICSR register, p. 169). The other ticks
+ * are lost. */
+static volatile bool s_updateRunning    = false;
+static uint32_t      s_updateStartMs    = 0;
+static TaskHandle_t  s_updateTaskHandle = NULL;
+
 /* Snapshots for the stall dump. Kept at file scope (not on the supervisor's
  * stack) because each TaskStatus_t array is MAX_NUM_OF_TASKS entries. 'prev' is
  * refreshed every healthy supervisor cycle so that, at stall time, comparing
@@ -93,7 +124,8 @@ static configRUN_TIME_COUNTER_TYPE prevTotalRunTime = 0;
 /*                       STATIC FUNCTION DECLARATIONS                          */
 /*******************************************************************************/
 
-static void dumpSystemStateOnStall(uint32_t stalledForMs);
+static void dumpSystemStateOnStall(const char *reason, uint32_t elapsedMs, uint32_t limitMs);
+static void giveUpPetting(TaskHandle_t culprit, const char *reason, uint32_t elapsedMs, uint32_t limitMs);
 
 /*******************************************************************************/
 /*                          STATIC FUNCTION DEFINITIONS                        */
@@ -120,11 +152,13 @@ static void dumpSystemStateOnStall(uint32_t stalledForMs);
  * client is gone or the network task is the thing that wedged.
  *
  * Parameters:
- *   - stalledForMs: how long the heartbeat had been stale at detection
+ *   - reason:    what went wrong, in words
+ *   - elapsedMs: how long it had been going on at detection
+ *   - limitMs:   the limit that was exceeded
  *
  * Returns: void
  */
-static void dumpSystemStateOnStall(uint32_t stalledForMs)
+static void dumpSystemStateOnStall(const char *reason, uint32_t elapsedMs, uint32_t limitMs)
 {
 	configRUN_TIME_COUNTER_TYPE totalNow = 0;
 	UBaseType_t countNow;
@@ -141,8 +175,8 @@ static void dumpSystemStateOnStall(uint32_t stalledForMs)
 	}
 
 	printf("\n========== WATCHDOG SUPERVISOR: STALL DETECTED ==========\n");
-	printf("Monitored task heartbeat stalled for ~%lu ms (deadline %lu ms)\n",
-		   (unsigned long)stalledForMs, (unsigned long)ALIVE_STALL_DEADLINE_MS);
+	printf("%s for ~%lu ms (limit %lu ms)\n",
+		   reason, (unsigned long)elapsedMs, (unsigned long)limitMs);
 	printf("Heap: free=%u  min-ever-free=%u  largest-block=%u (bytes)\n",
 		   (unsigned)heap.xAvailableHeapSpaceInBytes,
 		   (unsigned)heap.xMinimumEverFreeBytesRemaining,
@@ -193,14 +227,42 @@ static void dumpSystemStateOnStall(uint32_t stalledForMs)
 	printf("=========================================================\n");
 }
 
+/*
+ * Function: giveUpPetting
+ *
+ * Description: Leave a breadcrumb for the next boot, print a full live dump and
+ * stop petting, so the hardware watchdog resets the board.
+ *
+ * Parameters:
+ *   - culprit:   the task to blame, may be NULL if not known
+ *   - reason, elapsedMs, limitMs: see dumpSystemStateOnStall()
+ *
+ * Returns: void
+ */
+static void giveUpPetting(TaskHandle_t culprit, const char *reason, uint32_t elapsedMs, uint32_t limitMs)
+{
+	eTaskState  st   = (culprit != NULL) ? eTaskGetState(culprit) : eInvalid;
+	const char *name = (culprit != NULL) ? pcTaskGetName(culprit) : "?";
+
+	FaultHandler_RecordWatchdogStall(name, (uint32_t)st);
+	dumpSystemStateOnStall(reason, elapsedMs, limitMs);
+	s_stalled = true;
+}
+
 /*******************************************************************************/
 /*                          GLOBAL FUNCTION DEFINITIONS                        */
 /*******************************************************************************/
 
 void WatchdogSupervisor_HandleBootResetCause(void)
 {
+	/* A restart we asked for ourselves (see WatchdogSupervisor_RequestReset()) is not a fault */
+    if ((watchdog_hw->reason != 0) && (watchdog_hw->scratch[0] == PLANNED_RESET_MARKER))
+	{
+        watchdog_hw->scratch[0] = 0;
+        LOG("Planned restart\n");
+    }
 	/* Check if the system was reset by the watchdog */
-    if (watchdog_enable_caused_reboot())
+    else if (watchdog_enable_caused_reboot())
 	{
         /* If the system was reset by the watchdog, increment the counter in the scratch register.
          * A scratch register is a small, temporary storage location built into the hardware of a microcontroller
@@ -259,8 +321,9 @@ void WatchdogSupervisor_MainFunction(void)
 
 	/* Intentional reset from WatchdogSupervisor_RequestReset(): stop petting from
 	 * now on so the watchdog reboots us. No dump/breadcrumb - this is clean. */
-	if (ulTaskNotifyTake(pdTRUE, NON_BLOCKING) > 0)
+	if ((ulTaskNotifyTake(pdTRUE, NON_BLOCKING) > 0) && !s_stalled)
 	{
+		watchdog_hw->scratch[0] = PLANNED_RESET_MARKER;
 		s_stalled = true;
 	}
 
@@ -289,28 +352,34 @@ void WatchdogSupervisor_MainFunction(void)
 			(unsigned long)HEALTHY_UPTIME_MS);
 	}
 
-	uint32_t sinceProgressMs = (uint32_t)pdTICKS_TO_MS(now - s_lastProgressTick);
-
-	if (sinceProgressMs >= ALIVE_STALL_DEADLINE_MS)
+	if (s_updateRunning)
 	{
-		/* Stall: leave a cross-reset breadcrumb (so the cause is announced on the
-		 * next boot too), print a full live dump, then stop petting. */
-		eTaskState  st   = (s_monitoredTaskHandle != NULL)
-			? eTaskGetState(s_monitoredTaskHandle) : eInvalid;
-		const char *name = (s_monitoredTaskHandle != NULL)
-			? pcTaskGetName(s_monitoredTaskHandle) : "?";
+		/* The TLS handshake starves the monitored task for longer than its
+		 * deadline (seen on a Pico 2 W), so its heartbeat says nothing now. Limit
+		 * the total time instead, and keep the deadline fresh for when it is over. */
+		s_lastProgressTick = now;
 
-		FaultHandler_RecordWatchdogStall(name, (uint32_t)st);
-		dumpSystemStateOnStall(sinceProgressMs);
-		s_stalled = true;
+		uint32_t updateMs = to_ms_since_boot(get_absolute_time()) - s_updateStartMs;
+		if (updateMs >= UPDATE_TIME_LIMIT_MS)
+		{
+			giveUpPetting(s_updateTaskHandle, "Firmware update has been running", updateMs, UPDATE_TIME_LIMIT_MS);
+			return;
+		}
 	}
 	else
 	{
-		/* Healthy: pet the watchdog and roll the snapshot so the next cycle's
-		 * stall window has a fresh baseline to diff against. */
-		watchdog_update();
-		snapPrevCount = uxTaskGetSystemState(snapPrev, MAX_NUM_OF_TASKS, &prevTotalRunTime);
+		uint32_t sinceProgressMs = (uint32_t)pdTICKS_TO_MS(now - s_lastProgressTick);
+		if (sinceProgressMs >= ALIVE_STALL_DEADLINE_MS)
+		{
+			giveUpPetting(s_monitoredTaskHandle, "Monitored task heartbeat stalled", sinceProgressMs, ALIVE_STALL_DEADLINE_MS);
+			return;
+		}
 	}
+
+	/* Healthy: pet the watchdog and roll the snapshot so the next cycle's
+	 * stall window has a fresh baseline to diff against. */
+	watchdog_update();
+	snapPrevCount = uxTaskGetSystemState(snapPrev, MAX_NUM_OF_TASKS, &prevTotalRunTime);
 }
 
 void WatchdogSupervisor_ReportAlive(void)
@@ -324,21 +393,30 @@ void WatchdogSupervisor_ReportAlive(void)
 	s_aliveHeartbeat++;
 }
 
+void WatchdogSupervisor_UpdateStarted(void)
+{
+	s_updateTaskHandle = xTaskGetCurrentTaskHandle();
+	s_updateStartMs    = to_ms_since_boot(get_absolute_time());
+	s_updateRunning    = true; /* last, the supervisor reads the other two only when this is set */
+}
+
+void WatchdogSupervisor_UpdateFinished(void)
+{
+	s_updateRunning = false;
+}
+
 void WatchdogSupervisor_RequestReset(void)
 {
-	/* Reset the boot-loop counter since this is an intentional reset (it will
-	 * still be incremented once on the next boot but won't stack up). */
-	watchdog_hw->scratch[0] = 0;
-
 	if ((watchdog_hw->ctrl & WATCHDOG_CTRL_ENABLE_BITS) && (s_supervisorTaskHandle != NULL))
 	{
-		/* Tell the supervisor to stop petting the watchdog, causing a reset. */
+		/* Tell the supervisor to mark the restart as planned and stop petting the watchdog, causing a reset. */
 		xTaskNotifyGive(s_supervisorTaskHandle);
 	}
 	else
 	{
 		/* Watchdog was supposed to be enabled but isn't. Trigger a direct reset. */
 		LOG("Watchdog not enabled, triggering direct reset.\n");
+		watchdog_hw->scratch[0] = PLANNED_RESET_MARKER;
 		watchdog_reboot(0, 0, 10); /* Reboot after 10ms */
 	}
 }

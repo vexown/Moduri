@@ -42,7 +42,8 @@
  * If this boot was caused by the watchdog, increments the persistent reset
  * counter (watchdog scratch[0]); if too many resets have happened without the
  * board ever reaching healthy uptime, disables the watchdog and traps in
- * CriticalErrorHandler. Otherwise (a clean power-on) clears the counter.
+ * CriticalErrorHandler. A planned restart (see WatchdogSupervisor_RequestReset())
+ * or a clean power-on clears the counter.
  *
  * Must be called once, early in OS_start(), before the scheduler starts.
  */
@@ -78,10 +79,25 @@ void WatchdogSupervisor_MainFunction(void);
  */
 void WatchdogSupervisor_ReportAlive(void);
 
+/*
+ * @brief Call from the task that runs a firmware update, when it starts.
+ *
+ * The hardware watchdog stays on. Until WatchdogSupervisor_UpdateFinished() the
+ * supervisor ignores the heartbeat, which the TLS handshake starves, and limits
+ * the total time of the update instead.
+ */
+void WatchdogSupervisor_UpdateStarted(void);
+
+/*
+ * @brief Call when the firmware update has ended, successfully or not. Goes back
+ *        to checking the heartbeat.
+ */
+void WatchdogSupervisor_UpdateFinished(void);
+
 /**
  * @brief Request an intentional, clean reset of the board.
  *
- * Clears the boot-loop counter (this reset is deliberate, not a fault) and
+ * Marks the restart as planned, so the next boot doesn't count it as a fault, and
  * stops the watchdog being pet so the hardware reboots the board. Falls back to
  * a direct watchdog_reboot() if the watchdog is somehow not actually running.
  * The caller is expected to then block until the reset occurs.

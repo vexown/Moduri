@@ -124,14 +124,14 @@ This is the full timeline, assuming the board currently runs from **Bank A**.
 4. `WiFi_ProcessCommand()` sees `PICO_TRANSITION_TO_UPDATE_MODE` (5) and sets `WiFiState = UPDATE`.
 5. On the next `WiFi_MainFunction()` tick, `WiFi_UpdateState()` runs. It disconnects from the command server, opens a new TCP connection to `OTA_HTTPS_SERVER_IP_ADDRESS:443`, and calls `download_firmware()`.
 6. `download_firmware()`:
-   - disables the hardware watchdog,
+   - tells the watchdog supervisor that an update is running (ch. 14.1),
    - asks `check_active_bank()` → running from A, so the **target is B** (flash offset `0x220000`),
    - sets up mbedTLS and runs the TLS handshake,
    - sends `GET /firmware.bin`,
    - parses the HTTP response headers (`200 OK`, `Content-Length`),
    - accumulates the body in a 64 KB RAM buffer and flushes each full buffer to Bank B one 4 KB sector at a time,
    - writes the final partial buffer,
-   - closes TLS/TCP and re-enables the watchdog (2 s).
+   - closes TLS/TCP and tells the supervisor that the update is over.
 7. Back in `WiFi_UpdateState()`: if the result is `0` (complete), it reads the metadata, sets `update_pending = true`, writes it back, and calls `reset_system()`.
 8. `reset_system()` asks the watchdog supervisor to stop petting the watchdog. About 2 s later the hardware watchdog resets the chip.
 
@@ -624,7 +624,7 @@ Resuming from `total_received` (the last 64 KB boundary that reached flash) is t
 On every exit path (success or failure):
 - `mbedtls_ssl_close_notify()` + `tcp_client_disconnect()` if still connected,
 - free all five mbedTLS structs,
-- **`watchdog_enable(2000, true)`**, which re-arms the watchdog disabled at the start (ch. 14).
+- **`WatchdogSupervisor_UpdateFinished()`**, which makes the supervisor check the heartbeat again (ch. 14).
 
 ---
 
@@ -706,18 +706,33 @@ Erasing and programming 64 KB in one call keeps interrupts off for hundreds of m
 ## 14. Watchdog interplay and the first boot after an update
 
 ### 14.1 During the download
-- `download_firmware()` calls **`watchdog_disable()`** first. A TLS handshake plus several seconds of rate-limited download, with long interrupt-off periods, would otherwise risk a watchdog reset mid-flash.
-- `clean_up()` calls **`watchdog_enable(2000, true)`** at the end.
-- `WatchdogSupervisor` isn't told about the update. The TLS handshake keeps the CPU busy long enough that the low-priority `aliveTask` misses its 1.5 s deadline, so the supervisor reports a stall and stops petting for good. Nothing resets while the HW watchdog is off, but once `clean_up()` turns it back on, the board resets within 2 s whatever the code does next.
-- As a result, the first boot after an update prints a false `Previous boot crashed` (stalled task `Aliv`). See ch. 16.5.
+The hardware watchdog stays on, with its normal 2 s timeout. `download_firmware()` tells the supervisor about the update:
+- **`WatchdogSupervisor_UpdateStarted()`** at the start. The TLS handshake keeps the CPU busy for so long that the low-priority `aliveTask` misses its 1.5 s deadline. So during an update the supervisor ignores that heartbeat and keeps petting. It can, because it runs at a much higher priority (30) than the Network task (3).
+- **`WatchdogSupervisor_UpdateFinished()`** in `clean_up()`, which goes back to checking the heartbeat.
+
+Two things still protect the board while the heartbeat is ignored:
+
+| Problem | What ends it |
+|---|---|
+| Interrupts off for too long, or the whole system is stuck | The supervisor can't run either, so the hardware watchdog resets the board |
+| The update hangs, but the supervisor still runs | The supervisor stops petting after 60 s (`UPDATE_TIME_LIMIT_MS`) and prints a dump. The next boot reports the task that ran the update (`Netw`) |
+
+The 60 s are a pragmatic choice. The calculation is next to the define in `WatchdogSupervisor.c`.
+
+**Why flash writes don't trigger the watchdog:** interrupts are off while one 4 KB sector is erased and programmed.
+- Worst case: 240 ms erase + 16 pages × 2 ms = 272 ms (tSE and tPP max., W25Q32RV datasheet, revision F, 8.6, p. 73).
+- Measured: 49.8 ms at most, over the 113 sector writes of one update (one Pico 2 W, timed around `write_to_flash()`).
+
+Tested on a Pico 2 W: a normal update, a freeze with interrupts off in the middle of the download, and an endless loop in the Network task. After both hangs the board reset by itself and stayed on its current firmware.
 
 ### 14.2 The reboot
 `reset_system()` (`OS_manager.c:278`) → `WatchdogSupervisor_RequestReset()`:
-- zeroes `scratch[0]`, the boot-loop counter, because this reset is intentional,
-- notifies the supervisor task, which sets `s_stalled = true` and **stops petting**, so the chip resets about 2 s later,
-- if the HW watchdog isn't actually enabled, it calls `watchdog_reboot(0,0,10)` directly.
+- notifies the supervisor task, which writes `PLANNED_RESET_MARKER` to `scratch[0]` (normally the boot-loop counter) and **stops petting**, so the chip resets about 2 s later,
+- if the HW watchdog isn't actually enabled, writes the same marker and calls `watchdog_reboot(0,0,10)` directly.
 
-On the next boot the app's `WatchdogSupervisor_HandleBootResetCause()` sees a watchdog-caused reboot and increments `scratch[0]` to 1. That doesn't reach `MAX_WATCHDOG_RESETS` (3), and the counter is cleared after 60 s of healthy uptime.
+On the next boot the app's `WatchdogSupervisor_HandleBootResetCause()` finds the marker, logs "Planned restart" and sets the counter to 0. Any other watchdog reset increments the counter. At `MAX_WATCHDOG_RESETS` (3) the board halts in `CriticalErrorHandler`. 60 s of healthy uptime clear it.
+
+The marker is `0xFFFFFFFF` so that it also works with firmware that doesn't know it: that firmware adds 1, which wraps to 0. Any other large value would look like too many resets and halt the board.
 
 ### 14.3 First boot of the new image
 In `OS_manager.c` (around lines 211–247), before starting the scheduler:
@@ -743,7 +758,7 @@ So the version in metadata always describes the *running* image, and it's update
 | New image downloads fine but crashes at boot | Watchdog resets → bootloader boots it again (`update_pending` already cleared) → after 3 watchdog resets the app's `CriticalErrorHandler` halts. **No automatic rollback** to the old bank. |
 | New image's vector table looks wrong | Bootloader clears `update_pending`, stays on old bank. |
 | No valid bank at all | Bootloader spins in `while(1)` |
-| Download task hangs with HW watchdog disabled | The supervisor will notice the stall only if `aliveTask` stops too; but the HW watchdog is off, so the stall path (which only "stops petting") **can't reset the board**. Only `RequestReset` has the direct-reboot fallback. |
+| Update hangs | Watchdog reset, after about 2 s if the whole system is stuck, or at the 60 s limit if only the update is (ch. 14.1). Old bank. |
 
 ---
 
@@ -769,7 +784,6 @@ Tested on a Pico 2 W with images whose contents differ almost completely: A → 
 
 ### 16.5 Other observations
 - **No product ID.** The board downloads whatever the server offers, including another product's firmware.
-- **False crash report after an update.** The supervisor should be paused during the download, and planned reboots marked as planned (ch. 14.1).
 - **`cmd:5` always updates**, even to the same or an older version.
 - The last flash write isn't padded to a full 256-byte page.
 - **No rollback.** `boot_attempts` exists but nobody increments it. A typical design: the bootloader increments it on each boot of a "trial" image, the app clears it once healthy, and the bootloader reverts to the other bank after N failed attempts.
@@ -779,7 +793,6 @@ Tested on a Pico 2 W with images whose contents differ almost completely: A → 
 - `MAX_FIRMWARE_SIZE` (1 MB) is well below the bank size (1920 KB). That's fine for now (image ≈ 462 KB), but it's a silent ceiling.
 - The `206` response's `Content-Range` isn't checked against `total_received`.
 - `RECONNECT_MAX_ATTEMPTS 3` allows only 2 reconnects (`++` before `>=`).
-- During OTA the HW watchdog is off, so a hang inside the download (e.g. a flash op with IRQs off) can only be recovered by a power cycle.
 - `flash_layout.h` still says "TODO - design the layout / values are placeholders".
 - `Bootloader/metadata.ld` is unused.
 

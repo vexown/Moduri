@@ -29,7 +29,7 @@
  *
  *              Scratch register layout used:
  *
- *                  - scratch[0]    - reserved (existing watchdog reset counter)
+ *                  - scratch[0]    - reserved (watchdog reset counter or planned restart marker, see WatchdogSupervisor.c)
  *                  - scratch[1]    = magic | fault-type
  *                  - scratch[2]    = primary datum (PC / line / 0)
  *                  - scratch[3]    = secondary datum (LR / file-hash / first 4 chars of task name as ASCII)

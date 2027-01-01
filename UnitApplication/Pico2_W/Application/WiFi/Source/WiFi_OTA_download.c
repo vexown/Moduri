@@ -21,7 +21,6 @@
 #include "pico/cyw43_arch.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
-#include "hardware/watchdog.h"
 
 /* MBEDTLS includes */
 #include "mbedtls/ssl.h"
@@ -38,6 +37,7 @@
 #define OTA_INCLUDE_CERTIFICATE
 #include "WiFi_OTA_Config.h"
 #include "Common.h"
+#include "WatchdogSupervisor.h"
 
 /* Disable this module if OTA is not enabled */
 #if (OTA_ENABLED == ON)
@@ -226,8 +226,6 @@ int download_firmware(void)
     LOG("=== Starting firmware download ===\n");
     LOG("Target server: https://%s%s\n", OTA_HTTPS_SERVER_IP_ADDRESS, FIRMWARE_PATH);
 
-    watchdog_disable(); // Disable watchdog during OTA process
-
     uint8_t active_bank = check_active_bank();
     if (active_bank == INVALID_BANK) 
     {
@@ -238,6 +236,12 @@ int download_firmware(void)
     {
         inactive_bank = (active_bank == BANK_A) ? BANK_B : BANK_A; // Set the inactive bank to the opposite of the active one
     }
+
+    /* The watchdog stays on. Its 2 s timeout is much longer than the longest time with interrupts off, which is
+     * one write_to_flash() of a 4 KB sector: max. 272 ms. Calculation: sector erase 240 ms + 16 pages * 2 ms
+     * (tSE and tPP max., W25Q32RV datasheet, revision F, 8.6, p. 73). The flash chip is a W25Q32RVXHJQ 
+     * (Pico 2 W schematic, RP-008306-DS-1, p. 1). From here on every return goes through clean_up(). */
+    WatchdogSupervisor_UpdateStarted();
     
     /* Initialize mbedTLS */
     if (initialize_mbedtls_context(&ssl_context, &ssl_config, &CA_cert_OTA_server, &ctr_drbg_context, &entropy_context) != 0)
@@ -1096,7 +1100,7 @@ static void clean_up(mbedtls_ssl_context *p_ssl_context, mbedtls_ssl_config *p_s
     mbedtls_ctr_drbg_free(p_ctr_drbg_context);
     mbedtls_entropy_free(p_entropy_context);
 
-    watchdog_enable(((uint32_t)2000), true); // Re-enable watchdog after OTA download
+    WatchdogSupervisor_UpdateFinished();
 }
 
 #endif // OTA_ENABLED
