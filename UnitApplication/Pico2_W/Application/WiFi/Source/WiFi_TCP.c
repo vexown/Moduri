@@ -402,8 +402,8 @@ int tcp_receive_mbedtls_callback(void *shared_context, unsigned char *buf, size_
 
     if(buf_size == len)
     {
-        LOG("All data received successfully: %d bytes\n", buf_size);
-        LOG("Remaining data in buffer: %d bytes\n", clientGlobal->receive_length);
+        LOG_VERBOSE("All data received successfully: %d bytes\n", buf_size);
+        LOG_VERBOSE("Remaining data in buffer: %d bytes\n", clientGlobal->receive_length);
     }
     else if(buf_size > 0)
     {
@@ -1399,7 +1399,7 @@ static void tcp_client_process_recv_message(unsigned char* output_buffer, uint16
         /* Check if the output buffer is large enough to store the received data */
         if(clientGlobal->receive_length > *output_buffer_length)
         {
-            LOG("Output buffer is too small to store the received data. Not all data will be read. Call this function again to process the next batch.\n");
+            LOG_VERBOSE("Output buffer is too small to store the received data. Not all data will be read. Call this function again to process the next batch.\n");
             memcpy(output_buffer, clientGlobal->receive_buffer, *output_buffer_length); // Copy only the data that fits in the output buffer
 
             /* Remove ONLY the data that was copied to the output buffer from the receive buffer */
@@ -1456,7 +1456,7 @@ static void tcp_client_process_recv_message(unsigned char* output_buffer, uint16
             /* Print the entire received buffer (if not empty) */
             if(strlen((const char *)output_buffer) > 0)
             {
-                LOG("Data has been stored in the output buffer\n");
+                LOG_VERBOSE("Data has been stored in the output buffer\n");
             }
         }
         
@@ -1544,7 +1544,7 @@ static err_t tcp_client_recv_callback(void *arg, struct tcp_pcb *tpcb, struct pb
                 /* Update the total length of received data */
                 clientGlobal->receive_length += received_data_size;
                 
-                LOG("Appended %d bytes to receive_buffer, total %d\n", rcv_data->tot_len, clientGlobal->receive_length);
+                LOG_VERBOSE("Appended %d bytes to receive_buffer, total %d\n", rcv_data->tot_len, clientGlobal->receive_length);
                 
                 /* Signal that data is available */
                 xSemaphoreGive(tcp_data_available_semaphore);

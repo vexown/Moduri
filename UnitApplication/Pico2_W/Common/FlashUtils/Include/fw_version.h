@@ -9,7 +9,7 @@
  * MAJOR.MINOR.PATCH). The value is baked into the image at build time */
 #define FW_VERSION_MAJOR  1
 #define FW_VERSION_MINOR  2
-#define FW_VERSION_PATCH  0
+#define FW_VERSION_PATCH  1
 
 /* Product name, max. 15 characters. The application and the bootloader refuse images with another name, so change it
  * when you create a new product from this project. Units in use only accept updates with the name they already have. */

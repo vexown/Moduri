@@ -19,6 +19,7 @@
 
 /* SDK includes */
 #include "pico/cyw43_arch.h"
+#include "pico/time.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 
@@ -31,6 +32,7 @@
 /* Project includes */
 #include "flash_operations.h"
 #include "flash_layout.h"
+#include "fw_version.h"
 #include "image_header.h"
 #include "WiFi_OTA_download.h"
 #include "WiFi_TCP.h"
@@ -46,7 +48,7 @@
 /**********************************************************************/
 /*                          DEFINES                                   */
 /**********************************************************************/
-#define CHUNK_SIZE              65536       /* 32KB read chunks */
+#define CHUNK_SIZE              65536       /* 64KB read chunks */
 #define MAX_FIRMWARE_SIZE       1048576     /* 1MB maximum size */
 #define HTTP_HEADER_MAX_SIZE    2048        /* Max HTTP header size */
 #define HTTP_REQUEST_MAX_SIZE   512         /* Max HTTP request size */
@@ -228,6 +230,11 @@ int download_firmware(void)
     header_buf_pos = 0;
     reconnect_attempts = 0;
 
+    /* For the total time in the log. It comes from the hardware timer, because the RTOS clock (xTaskGetTickCount) falls
+     * behind during flash writes, see s_updateStartMs in WatchdogSupervisor.c */
+    uint32_t start_time_ms = to_ms_since_boot(get_absolute_time());
+    (void)start_time_ms; // LOG is empty in release builds, without this line the compiler would report an unused variable there
+
     LOG("=== Starting firmware download ===\n");
     LOG("Target server: https://%s%s\n", OTA_HTTPS_SERVER_IP_ADDRESS, FIRMWARE_PATH);
 
@@ -363,7 +370,7 @@ int download_firmware(void)
         }
         else if(processing_status == 1)
         {
-            LOG("Decrypted data processed, but more data expected\n");
+            LOG_VERBOSE("Decrypted data processed, but more data expected\n");
             continue; // Continue reading if more data is expected
         }
         else if(processing_status == -2)
@@ -415,6 +422,7 @@ int download_firmware(void)
         /* Read the whole image back from flash and check it. This covers both the download and the flash writes. */
         image_status_t image_status = check_image((inactive_bank == BANK_A) ? APP_BANK_A_START : APP_BANK_B_START);
         LOG("New firmware check: %s\n", image_status_text(image_status));
+        LOG("Total download time: %lu ms\n", (unsigned long)(to_ms_since_boot(get_absolute_time()) - start_time_ms));
         if (image_status == IMAGE_OK) result = 0;  // Success
     } 
     else if (total_received > 0) 
@@ -422,16 +430,18 @@ int download_firmware(void)
         LOG("Firmware download partial: %zu/%d bytes\n", total_received, expected_size);
         result = (int)total_received;  // Partial success
     } 
-    else 
-    {
-        LOG("Firmware download failed\n");
-        /* result already initialized to -1 */
-    }
     
     /*************************** Finalization and clean up **************************/
     clean_up(&ssl_context, &ssl_config, &CA_cert_OTA_server, &ctr_drbg_context, &entropy_context);
 
-    LOG("=== Firmware download complete ===\n");
+    if (result == 0)
+    {
+        LOG("=== Firmware download complete ===\n");
+    }
+    else
+    {
+        LOG("=== Firmware download failed ===\n");
+    }
 
     return result;
 }
@@ -754,7 +764,7 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
     if (p_ssl_read_status > 0) // Successfully read and decrypted data
     {
         size_t decrypted_data_len = (size_t)p_ssl_read_status; // Rename for clarity. Cast is safe since p_ssl_read_status is positive
-        LOG("Received %zu bytes of decrypted data\n", decrypted_data_len);
+        LOG_VERBOSE("Received %zu bytes of decrypted data\n", decrypted_data_len);
 
         timeout_value = xTaskGetTickCount() + pdMS_TO_TICKS(READ_TIMEOUT_MS); // Reset timeout on successful read
         
@@ -815,6 +825,18 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
                     const image_header_t *image_header = (const image_header_t *)p_flash_buffer;
                     image_status_t header_status = check_image_header(image_header);
                     if (header_status == IMAGE_OK && image_header->image_size_bytes != expected_size) header_status = IMAGE_BAD_SIZE;
+
+                    /* Print this for refused images too, it shows what is on the server. Without our magic the fields mean nothing.
+                     * The name gets a maximum length, because another product's header may not have the terminating zero. */
+                    if (header_status != IMAGE_NO_HEADER)
+                    {
+                        LOG("New firmware: %.*s %lu.%lu.%lu, %lu bytes\n", (int)IMAGE_PRODUCT_SIZE_BYTES, image_header->product,
+                            (unsigned long)FW_VERSION_GET_MAJOR(image_header->version),
+                            (unsigned long)FW_VERSION_GET_MINOR(image_header->version),
+                            (unsigned long)FW_VERSION_GET_PATCH(image_header->version),
+                            (unsigned long)image_header->image_size_bytes);
+                    }
+
                     if (header_status != IMAGE_OK)
                     {
                         LOG("New firmware refused before writing to flash: %s\n", image_status_text(header_status));
@@ -843,7 +865,7 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
                     for (size_t sector_offset_in_buf = 0; sector_offset_in_buf < CHUNK_SIZE; sector_offset_in_buf += FLASH_SECTOR_SIZE)
                     {
                         uint32_t sector_write_offset = chunk_base_offset + sector_offset_in_buf;
-                        LOG("  Sector %2zu/16: erasing+programming 0x%lx\n",
+                        LOG_VERBOSE("  Sector %2zu/16: erasing+programming 0x%lx\n",
                             (sector_offset_in_buf / FLASH_SECTOR_SIZE) + 1u,
                             sector_write_offset);
                         if (!write_to_flash(sector_write_offset, p_flash_buffer + sector_offset_in_buf, FLASH_SECTOR_SIZE))
@@ -851,7 +873,7 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
                             LOG("Flash write failed at sector offset 0x%lx\n", sector_write_offset);
                             return -1;
                         }
-                        LOG("  Sector done: 0x%lx\n", sector_write_offset);
+                        LOG_VERBOSE("  Sector done: 0x%lx\n", sector_write_offset);
                         /* Yield so tcpip_task can ACK and CYW43 can drain its RX buffer. */
                         vTaskDelay(pdMS_TO_TICKS(2));
                     }
@@ -861,7 +883,7 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
                 }
                 else
                 {
-                    LOG("Buffering %zu bytes in flash buffer - not a full CHUNK yet (which is %zu bytes)\n", flash_buf_pos, CHUNK_SIZE);
+                    LOG_VERBOSE("Buffering %zu bytes in flash buffer - not a full CHUNK yet (which is %zu bytes)\n", flash_buf_pos, CHUNK_SIZE);
                 }
             }
             /* Check for download completion based on expected_size *after* processing the chunk
@@ -886,7 +908,7 @@ static int process_decrypted_data(const uint8_t *p_decrypted_data_buffer, int p_
             }
             else
             {
-                LOG("Download not complete yet (received %zu + buffered %zu < expected %zu)\n", total_received, flash_buf_pos, expected_size);
+                LOG_VERBOSE("Download not complete yet (received %zu + buffered %zu < expected %zu)\n", total_received, flash_buf_pos, expected_size);
                 return 1; // Indicate more data is expected
             }
         }
@@ -1076,13 +1098,13 @@ static int write_last_chunk_to_flash(uint8_t *p_flash_buffer, size_t p_flash_buf
             size_t bytes_left = p_flash_buf_pos - bytes_flushed;
             size_t this_write = (bytes_left >= FLASH_SECTOR_SIZE) ? FLASH_SECTOR_SIZE : bytes_left;
             uint32_t sector_write_offset = chunk_base_offset + bytes_flushed;
-            LOG("  Final sector: erasing+programming 0x%lx (%zu bytes)\n", sector_write_offset, this_write);
+            LOG_VERBOSE("  Final sector: erasing+programming 0x%lx (%zu bytes)\n", sector_write_offset, this_write);
             if (!write_to_flash(sector_write_offset, p_flash_buffer + bytes_flushed, this_write))
             {
                 LOG("Final flash write failed at sector offset 0x%lx\n", sector_write_offset);
                 return -1; // Indicate failure
             }
-            LOG("  Final sector done: 0x%lx\n", sector_write_offset);
+            LOG_VERBOSE("  Final sector done: 0x%lx\n", sector_write_offset);
             bytes_flushed += this_write;
             /* Yield so tcpip_task can run between sectors. Not strictly required for the final flush
              * (the stream is done), but keeps behavior consistent and avoids starving the network

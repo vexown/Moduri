@@ -56,5 +56,13 @@
      #endif
  #endif
  
+ /* Use this option to print a message for every received packet and every flash sector (LOG_VERBOSE in Common.h). It helps when a download
+  * fails halfway. Otherwise keep it OFF: in one update these were about 3000 lines, and most of the 180 KB that were printed (UART log of an
+  * update 1.2.0 -> 1.2.0 on a Pico 2 W, 2027-01-01). At 115200 baud, 180 KB take 180000 bytes * 10 bits / 115200 = 15.6 s.
+  * Measured on the same board on 2027-01-02, from the start of the download to the end of the image check: 23.9 s with these messages (one update),
+  * 8.7 s without them (two updates).
+  * Some of the messages are in WiFi_TCP.c, so they also appear outside of updates. */
+ #define OTA_VERBOSE_LOGS        OFF
+ 
  #endif // MODURICONFIG_H
   

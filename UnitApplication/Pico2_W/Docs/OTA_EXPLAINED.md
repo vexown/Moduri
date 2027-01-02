@@ -500,6 +500,8 @@ Every outcome reboots. The comments explain why: retrying in the same boot cause
 
 Logging: with `OTA_ENABLED == ON`, `LOG` is plain `printf` (UART/USB) even in debug builds (`Common.h:28`). Logs are deliberately *not* sent over TCP, because the one TCP connection is the OTA stream.
 
+Messages that repeat for every packet or flash sector use `LOG_VERBOSE` and are off by default. Turn them on with `OTA_VERBOSE_LOGS` in `ModuriConfig.h` if a download fails halfway. What stays is one line per 64 KB, the product, version and size of the new image, the total time, and all errors.
+
 ---
 
 ## 11. The download module in detail (`WiFi_OTA_download.c`)
@@ -525,7 +527,7 @@ File-scope statics, all reset at the top of `download_firmware()`:
 Constants:
 
 ```c
-#define CHUNK_SIZE            65536   // staging buffer (comment says "32KB" — stale)
+#define CHUNK_SIZE            65536   // staging buffer
 #define MAX_FIRMWARE_SIZE     1048576 // 1 MB cap on Content-Length (bank is 1920 KB)
 #define HTTP_HEADER_MAX_SIZE  2048
 #define HANDSHAKE_TIMEOUT_MS  15000
@@ -826,7 +828,6 @@ The image header (ch. 6.5) closes this. Tested on a Pico 2 W, over Wi-Fi unless 
 ### 16.5 Other observations
 - **`cmd:5` always updates**, even to the same or an older version. Left like this on purpose, to keep it simple.
 - **No rollback.** `boot_attempts` exists but nobody increments it. A typical design: the bootloader increments it on each boot of a "trial" image, the app clears it once healthy, and the bootloader reverts to the other bank after N failed attempts.
-- `CHUNK_SIZE` comment says 32 KB; the value is 64 KB.
 - `MAX_FIRMWARE_SIZE` (1 MB) is well below the bank size (1920 KB). That's fine for now (image ≈ 464 KB), but it's a silent ceiling.
 - The `206` response's `Content-Range` isn't checked against `total_received`.
 - `RECONNECT_MAX_ATTEMPTS 3` allows only 2 reconnects (`++` before `>=`).
@@ -860,8 +861,8 @@ The image header (ch. 6.5) closes this. Tested on a Pico 2 W, over Wi-Fi unless 
 | `Application/OS/Include/mbedtls_config.h` | TLS 1.2, 16 KB records, HW entropy |
 | `Application/OS/Source/OS_manager.c` | Active-bank and version log, `reset_system()` |
 | `Application/OS/Source/WatchdogSupervisor.c` | Performs the reboot; boot-loop counter |
-| `Application/Misc/Include/ModuriConfig.h` | `OTA_ENABLED` and its config constraints |
-| `Application/Misc/Include/Common.h` | `LOG` → `printf` when OTA enabled |
+| `Application/Misc/Include/ModuriConfig.h` | `OTA_ENABLED` and its config constraints, `OTA_VERBOSE_LOGS` |
+| `Application/Misc/Include/Common.h` | `LOG` → `printf` when OTA enabled, `LOG_VERBOSE` |
 | `Build.sh` | Builds all, copies to `output/` |
 | `Flash_Bootloader.sh` | Bootloader + `metadata.bin @ 0x1003F000` |
 | `Flash_Application.sh` | Writes `moduri.bin` to both banks via OpenOCD |

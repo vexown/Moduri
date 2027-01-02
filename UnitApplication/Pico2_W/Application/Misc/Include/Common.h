@@ -34,6 +34,14 @@
     #define LOG(...)
 #endif
 
+/* For messages that repeat for every packet or flash sector. They are separate from LOG, because there are so many of them
+ * that they hide the important messages and keep the UART busy for seconds. Turned on with OTA_VERBOSE_LOGS in ModuriConfig.h */
+#if (OTA_VERBOSE_LOGS == ON)
+    #define LOG_VERBOSE LOG
+#else
+    #define LOG_VERBOSE(...)
+#endif
+
 /* Error IDs */
 #define ERROR_ID_TASK_FAILED_TO_CREATE              (uint8_t)(0x1U)
 #define ERROR_ID_WIFI_DID_NOT_CONNECT               (uint8_t)(0x2U)
